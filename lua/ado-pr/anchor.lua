@@ -20,7 +20,14 @@ local M = {}
 -- whole character, which is exactly what an inclusive col_end wants but reads col_start one
 -- too high for a non-BMP (2-code-unit) leading character. Unconfirmed beyond BMP either way.
 local function utf16_offset(line, byte_col)
-  return vim.str_utfindex(line, 'utf-16', byte_col)
+  if vim.fn.has('nvim-0.11') == 1 then
+    return vim.str_utfindex(line, 'utf-16', byte_col)
+  else
+    -- Pre-0.11 lacks the 3-arg encoding-name overload; the 2-arg form returns
+    -- (utf32_index, utf16_index), so the second value is the one we want.
+    local _, utf16 = vim.str_utfindex(line, byte_col)
+    return utf16
+  end
 end
 
 -- Pure resolver. opts:

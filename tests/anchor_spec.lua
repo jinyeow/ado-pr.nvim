@@ -345,6 +345,39 @@ do
   eq(a.col_end, 4, 'utf-16 conversion: col_end is the UTF-16 index, not the byte column')
 end
 
+-- Neovim <0.11 lacks the 3-arg `vim.str_utfindex(s, 'utf-16', idx)` overload (#63);
+-- `utf16_offset` falls back to the 2-arg form there. Force that path by stubbing
+-- `vim.fn.has('nvim-0.11')` to 0 and confirm the UTF-16 conversion still matches the
+-- >=0.11 path's result for the same BMP multi-byte input ('café').
+do
+  local real_has = vim.fn.has
+  vim.fn.has = function(feature)
+    if feature == 'nvim-0.11' then
+      return 0
+    end
+    return real_has(feature)
+  end
+
+  local a = anchor.resolve({
+    path = 'src/foo.lua',
+    oldpath = 'src/foo.lua',
+    winid_a = 1000,
+    winid_b = 1001,
+    cur_win = 1001,
+    line_start = 2,
+    line_end = 2,
+    mark_start = { line = 2, col = 1 },
+    mark_end = { line = 2, col = 4 }, -- byte column of 'é' (c=1,a=2,f=3,é=4)
+    first_line = 'café',
+    last_line = 'café',
+  })
+
+  vim.fn.has = real_has
+
+  eq(a.col_start, 1, 'pre-0.11 fallback: col_start (ascii) unaffected')
+  eq(a.col_end, 4, 'pre-0.11 fallback: col_end is the UTF-16 index, not the byte column')
+end
+
 -- An empty line in the fallback path (no/stale marks) must not send ADO offset 0 --
 -- rejected outright by the REST API (ADR-0003 Context). 1 is the closest valid value.
 do
