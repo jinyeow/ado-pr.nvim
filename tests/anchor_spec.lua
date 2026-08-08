@@ -484,6 +484,47 @@ do
   eq(a.col_end, 5, 'partial mark match (start stale, end matches): col_end falls back to full line length')
 end
 
+-- Finding f2: col_start on a non-BMP (surrogate-pair) leading character must land at the
+-- character's start, not one UTF-16 code unit past it. The round-up conversion that's
+-- correct for an inclusive col_end over-shoots col_start. 😀 is a 4-byte UTF-8 / 2-UTF-16-
+-- unit character; marking its leading byte (col 1) must give col_start == 1.
+do
+  local a = anchor.resolve({
+    path = 'src/foo.lua',
+    oldpath = 'src/foo.lua',
+    winid_a = 1000,
+    winid_b = 1001,
+    cur_win = 1001,
+    line_start = 2,
+    line_end = 2,
+    mark_start = { line = 2, col = 1 },
+    mark_end = { line = 2, col = 1 },
+    first_line = '\240\159\152\128abc',
+    last_line = '\240\159\152\128abc',
+  })
+  eq(a.col_start, 1, 'non-BMP leading char: col_start lands at the character start')
+end
+
+-- Finding f6: col_start on a multi-byte BMP character's leading byte (é, 2-byte UTF-8,
+-- 1 UTF-16 unit) -- byte-column and UTF-16-column coincide here, but pins that col_start
+-- is actually exercised on a non-ASCII column, not just col_end.
+do
+  local a = anchor.resolve({
+    path = 'src/foo.lua',
+    oldpath = 'src/foo.lua',
+    winid_a = 1000,
+    winid_b = 1001,
+    cur_win = 1001,
+    line_start = 2,
+    line_end = 2,
+    mark_start = { line = 2, col = 4 }, -- leading byte of 'é' (c=1,a=2,f=3,é=4)
+    mark_end = { line = 2, col = 6 },
+    first_line = 'café x',
+    last_line = 'café x',
+  })
+  eq(a.col_start, 4, 'BMP leading char: col_start on non-ASCII column')
+end
+
 if #failures > 0 then
   io.stderr:write(('FAIL %d/%d\n'):format(#failures, count))
   for _, f in ipairs(failures) do

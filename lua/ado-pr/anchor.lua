@@ -10,15 +10,17 @@
 -- panel selection; `current()` reads those from diffview's `cur_entry`.
 local M = {}
 
--- Convert a Neovim byte-column mark (1-based, as returned by getpos()) to ADO's 1-based,
--- inclusive, UTF-16 code-unit offset (ADR-0003). `vim.str_utfindex(line, 'utf-16', byte_col)`
--- counts UTF-16 code units across the character-start bytes within the line's first
--- `byte_col` bytes -- since `byte_col` already sits on the target character's leading byte,
--- that count is exactly the character's 1-based inclusive offset. Not `vim.str_utf_pos`,
--- which counts codepoints and would silently diverge on non-BMP characters.
--- Known gap (BMP-only, per ADR-0003): this rounds a mid-character byte index UP past the
--- whole character, which is exactly what an inclusive col_end wants but reads col_start one
--- too high for a non-BMP (2-code-unit) leading character. Unconfirmed beyond BMP either way.
+-- Convert a Neovim byte-column mark (1-based, as returned by getpos()) to ADO's 1-based
+-- UTF-16 code-unit count (ADR-0003). `vim.str_utfindex(line, 'utf-16', byte_col)` counts
+-- UTF-16 code units across the character-start bytes within the line's first `byte_col`
+-- bytes. For an inclusive col_end, byte_col sits on the target character's leading byte, so
+-- the count is exactly that character's 1-based inclusive offset; for col_start (M.resolve),
+-- byte_col is passed one byte short of the leading byte so the count is the number of units
+-- strictly before it, then the caller adds 1. Not `vim.str_utf_pos`, which counts codepoints
+-- and would silently diverge on non-BMP characters.
+-- Known gap (per ADR-0003): the local Lua math above is internally consistent for both
+-- col_start and col_end (see M.resolve), but ADO's actual non-BMP offset semantics are
+-- unverified against a live PR -- that requires a live spike per ADR-0003.
 local function utf16_offset(line, byte_col)
   if vim.fn.has('nvim-0.11') == 1 then
     return vim.str_utfindex(line, 'utf-16', byte_col)
@@ -106,7 +108,11 @@ function M.resolve(opts)
     -- line's mark column can likewise exceed its (zero) length. ADO does not validate
     -- offset against line content, so an unclamped value would fail silently instead
     -- of erroring -- `str_utfindex` itself errors "index out of range" on one.
-    col_start = utf16_offset(first_line, math.min(opts.mark_start.col, #first_line))
+    -- col_start: count UTF-16 code units strictly BEFORE the start character's leading
+    -- byte, then add 1 -- the round-up form below is correct for an inclusive col_end but
+    -- would land col_start one UTF-16 code unit past a non-BMP leading character (f2).
+    local start_byte_col = math.min(opts.mark_start.col, #first_line)
+    col_start = utf16_offset(first_line, math.max(start_byte_col - 1, 0)) + 1
     col_end = utf16_offset(last_line, math.min(opts.mark_end.col, #last_line))
   else
     local last_line = opts.last_line or ''
