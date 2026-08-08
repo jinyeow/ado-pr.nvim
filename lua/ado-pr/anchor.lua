@@ -10,6 +10,19 @@
 -- panel selection; `current()` reads those from diffview's `cur_entry`.
 local M = {}
 
+-- Convert a Neovim byte-column mark (1-based, as returned by getpos()) to ADO's 1-based,
+-- inclusive, UTF-16 code-unit offset (ADR-0003). `vim.str_utfindex(line, 'utf-16', byte_col)`
+-- counts UTF-16 code units across the character-start bytes within the line's first
+-- `byte_col` bytes -- since `byte_col` already sits on the target character's leading byte,
+-- that count is exactly the character's 1-based inclusive offset. Not `vim.str_utf_pos`,
+-- which counts codepoints and would silently diverge on non-BMP characters.
+-- Known gap (BMP-only, per ADR-0003): this rounds a mid-character byte index UP past the
+-- whole character, which is exactly what an inclusive col_end wants but reads col_start one
+-- too high for a non-BMP (2-code-unit) leading character. Unconfirmed beyond BMP either way.
+local function utf16_offset(line, byte_col)
+  return vim.str_utfindex(line, 'utf-16', byte_col)
+end
+
 -- Pure resolver. opts:
 --   path       new-side repo-relative path (diffview FileEntry.path)
 --   oldpath    old-side repo-relative path (FileEntry.oldpath; set ONLY on renames)
@@ -19,9 +32,20 @@ local M = {}
 --   cur_win    the currently focused window id
 --   line_start one-based first line of the anchor (the cursor line for a plain comment)
 --   line_end   one-based last line of the anchor (equal to line_start for a plain comment)
--- Returns { filePath = '/rel/path', side = 'right'|'left', line_start, line_end }, or nil, err.
--- The anchor is always range-shaped (ADR-0003); a single-line comment is the degenerate
--- case where line_start == line_end, not a separate code path.
+--   mark_start { line, col } -- getpos("'<"), col is a 1-based byte column
+--   mark_end   { line, col } -- getpos("'>"); col is `v:maxcol` (2147483647) for a
+--              linewise (`V`) selection
+--   first_line text of the line_start row (needed only when the marks are trusted)
+--   last_line  text of the line_end row (needed for col_end, trusted marks or fallback)
+-- Returns { filePath = '/rel/path', side = 'right'|'left', line_start, line_end, col_start,
+-- col_end }, or nil, err. The anchor is always range-shaped (ADR-0003); a single-line
+-- comment is the degenerate case where line_start == line_end, not a separate code path.
+--
+-- Columns (issue #62): `'<`/`'>` marks are trusted only when both their lines match
+-- line_start/line_end -- `-range` fires even with no live visual selection (e.g.
+-- `:1,5AdoPrComment`), in which case the marks are stale (leftover from an earlier
+-- selection) or unset (line 0). On a mismatch, or with no marks at all, the anchor falls
+-- back to the full-line span: col_start = 1, col_end = the line's UTF-16 length.
 function M.resolve(opts)
   local side
   if opts.cur_win == opts.winid_b then
@@ -54,7 +78,37 @@ function M.resolve(opts)
   end
 
   local filePath = '/' .. raw:gsub('\\', '/'):gsub('^/', '')
-  return { filePath = filePath, side = side, line_start = opts.line_start, line_end = opts.line_end }
+
+  local col_start, col_end
+  local marks_valid = opts.mark_start and opts.mark_end and opts.mark_start.line == opts.line_start and opts.mark_end.line == opts.line_end
+  if marks_valid then
+    local first_line = opts.first_line or ''
+    local last_line = opts.last_line or ''
+    -- Clamp both ends to the real line length before conversion: a linewise (`V`)
+    -- selection sets the end mark's column to `v:maxcol` (2147483647), and an empty
+    -- line's mark column can likewise exceed its (zero) length. ADO does not validate
+    -- offset against line content, so an unclamped value would fail silently instead
+    -- of erroring -- `str_utfindex` itself errors "index out of range" on one.
+    col_start = utf16_offset(first_line, math.min(opts.mark_start.col, #first_line))
+    col_end = utf16_offset(last_line, math.min(opts.mark_end.col, #last_line))
+  else
+    local last_line = opts.last_line or ''
+    col_start = 1
+    col_end = utf16_offset(last_line, #last_line)
+  end
+  -- offset: 0 is rejected outright by the REST API (ADR-0003); an empty line has no
+  -- character to anchor to, but 1 is the closest valid value, not a hard error.
+  col_start = math.max(col_start, 1)
+  col_end = math.max(col_end, 1)
+
+  return {
+    filePath = filePath,
+    side = side,
+    line_start = opts.line_start,
+    line_end = opts.line_end,
+    col_start = col_start,
+    col_end = col_end,
+  }
 end
 
 -- Adapter: read the active diffview view (via ado-pr.diffview_state) and
@@ -71,6 +125,19 @@ function M.current(range)
     return nil, err
   end
   local windows = state.windows
+
+  -- '<'/'>' persist independently of -range and still carry the columns (ADR-0003);
+  -- read them here so `resolve` can decide whether to trust them.
+  local mark_start, mark_end, first_line, last_line
+  if range then
+    local ms = vim.fn.getpos("'<")
+    local me = vim.fn.getpos("'>")
+    mark_start = { line = ms[2], col = ms[3] }
+    mark_end = { line = me[2], col = me[3] }
+    first_line = vim.fn.getline(range.line_start)
+    last_line = vim.fn.getline(range.line_end)
+  end
+
   return M.resolve({
     path = state.entry.path,
     oldpath = state.entry.oldpath,
@@ -80,6 +147,10 @@ function M.current(range)
     cur_win = vim.api.nvim_get_current_win(),
     line_start = range and range.line_start,
     line_end = range and range.line_end,
+    mark_start = mark_start,
+    mark_end = mark_end,
+    first_line = first_line,
+    last_line = last_line,
   })
 end
 
