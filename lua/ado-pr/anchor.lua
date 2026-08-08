@@ -39,6 +39,12 @@ end
 --   cur_win    the currently focused window id
 --   line_start one-based first line of the anchor (the cursor line for a plain comment)
 --   line_end   one-based last line of the anchor (equal to line_start for a plain comment)
+--   explicit_range whether an explicit range/selection was actually given (Neovim's
+--              `-range` callback opt: `o.range > 0`) -- NOT whether marks happen to be
+--              present. Defaults to true (legacy callers that predate this option keep
+--              trusting well-formed marks); pass `false` to force the full-line fallback
+--              even when the marks line up, e.g. a plain no-range cursor invocation with
+--              marks left over from an earlier selection (issue #63 fixup, finding f1).
 --   mark_start { line, col } -- getpos("'<"), col is a 1-based byte column
 --   mark_end   { line, col } -- getpos("'>"); col is `v:maxcol` (2147483647) for a
 --              linewise (`V`) selection
@@ -87,7 +93,11 @@ function M.resolve(opts)
   local filePath = '/' .. raw:gsub('\\', '/'):gsub('^/', '')
 
   local col_start, col_end
-  local marks_valid = opts.mark_start and opts.mark_end and opts.mark_start.line == opts.line_start and opts.mark_end.line == opts.line_end
+  local marks_valid = opts.explicit_range ~= false
+    and opts.mark_start
+    and opts.mark_end
+    and opts.mark_start.line == opts.line_start
+    and opts.mark_end.line == opts.line_end
   if marks_valid then
     local first_line = opts.first_line or ''
     local last_line = opts.last_line or ''
@@ -121,10 +131,12 @@ end
 -- Adapter: read the active diffview view (via ado-pr.diffview_state) and
 -- resolve the cursor/range. Untested (thin glue over diffview internals); validated
 -- by smoke test. Keep logic in `resolve`, above.
--- range: { line_start, line_end } -- the command's o.line1/o.line2 -- Neovim's `-range` on
--- a user command defaults these to the cursor line when no range was given, so a plain
--- `:AdoPrComment` and a `:'<,'>AdoPrComment` both flow through the same call shape
--- (ADR-0003).
+-- range: { line_start, line_end, explicit } -- line_start/line_end are the command's
+-- o.line1/o.line2 -- Neovim's `-range` on a user command defaults these to the cursor line
+-- when no range was given, so a plain `:AdoPrComment` and a `:'<,'>AdoPrComment` both flow
+-- through the same call shape (ADR-0003). `explicit` is the command's `o.range > 0` --
+-- whether an explicit range/selection was actually given, as opposed to line_start/line_end
+-- merely defaulting to the cursor line (issue #63 fixup, finding f1).
 function M.current(range)
   local diffview_state = require('ado-pr.diffview_state')
   local state, err = diffview_state.current()
@@ -133,16 +145,19 @@ function M.current(range)
   end
   local windows = state.windows
 
-  -- '<'/'>' persist independently of -range and still carry the columns (ADR-0003);
-  -- read them here so `resolve` can decide whether to trust them.
+  -- '<'/'>' persist independently of -range and could otherwise be mistaken for a live
+  -- selection; only read them when an explicit range was actually given, so a plain
+  -- no-range invocation never even sees stale marks left over from an earlier selection.
   local mark_start, mark_end, first_line, last_line
   if range then
-    local ms = vim.fn.getpos("'<")
-    local me = vim.fn.getpos("'>")
-    mark_start = { line = ms[2], col = ms[3] }
-    mark_end = { line = me[2], col = me[3] }
     first_line = vim.fn.getline(range.line_start)
     last_line = vim.fn.getline(range.line_end)
+    if range.explicit then
+      local ms = vim.fn.getpos("'<")
+      local me = vim.fn.getpos("'>")
+      mark_start = { line = ms[2], col = ms[3] }
+      mark_end = { line = me[2], col = me[3] }
+    end
   end
 
   return M.resolve({
@@ -154,6 +169,7 @@ function M.current(range)
     cur_win = vim.api.nvim_get_current_win(),
     line_start = range and range.line_start,
     line_end = range and range.line_end,
+    explicit_range = range and range.explicit,
     mark_start = mark_start,
     mark_end = mark_end,
     first_line = first_line,

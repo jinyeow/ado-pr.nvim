@@ -419,6 +419,71 @@ do
   end
 end
 
+-- Finding f1 (#63 fixup): a plain, non-visual `:AdoPrComment` gives no explicit range
+-- (Neovim's `-range` callback opt reports `o.range == 0`), even when '<'/'>' marks happen
+-- to still sit on the same line from an earlier, unrelated visual selection. Without a
+-- signal that an explicit range was actually given, marks_valid trusted them on
+-- line-equality alone. `explicit_range = false` must force the full-line fallback
+-- regardless of matching mark lines.
+do
+  local a = anchor.resolve({
+    path = 'src/foo.lua',
+    oldpath = 'src/foo.lua',
+    winid_a = 1000,
+    winid_b = 1001,
+    cur_win = 1001,
+    line_start = 9,
+    line_end = 9,
+    explicit_range = false,
+    mark_start = { line = 9, col = 3 },
+    mark_end = { line = 9, col = 7 },
+    first_line = 'hello world',
+    last_line = 'hello world',
+  })
+  eq(a.col_start, 1, 'no explicit range: col_start falls back to 1 despite matching stale marks')
+  eq(a.col_end, 11, 'no explicit range: col_end falls back to full line length despite matching stale marks')
+end
+
+-- Finding f5: the AND-condition branch of marks_valid where only ONE mark's line matches
+-- line_start/line_end is untested elsewhere -- both prior staleness tests mismatch BOTH
+-- marks. A partial match must still untrust the whole pair and fall back to the full-line
+-- span on both ends.
+do
+  local a = anchor.resolve({
+    path = 'src/foo.lua',
+    oldpath = 'src/foo.lua',
+    winid_a = 1000,
+    winid_b = 1001,
+    cur_win = 1001,
+    line_start = 5,
+    line_end = 5,
+    mark_start = { line = 5, col = 3 }, -- matches line_start
+    mark_end = { line = 9, col = 7 }, -- stale: does not match line_end
+    first_line = 'hello',
+    last_line = 'hello',
+  })
+  eq(a.col_start, 1, 'partial mark match (start matches, end stale): col_start falls back to 1')
+  eq(a.col_end, 5, 'partial mark match (start matches, end stale): col_end falls back to full line length')
+end
+
+do
+  local a = anchor.resolve({
+    path = 'src/foo.lua',
+    oldpath = 'src/foo.lua',
+    winid_a = 1000,
+    winid_b = 1001,
+    cur_win = 1001,
+    line_start = 5,
+    line_end = 5,
+    mark_start = { line = 1, col = 3 }, -- stale: does not match line_start
+    mark_end = { line = 5, col = 7 }, -- matches line_end
+    first_line = 'hello',
+    last_line = 'hello',
+  })
+  eq(a.col_start, 1, 'partial mark match (start stale, end matches): col_start falls back to 1')
+  eq(a.col_end, 5, 'partial mark match (start stale, end matches): col_end falls back to full line length')
+end
+
 if #failures > 0 then
   io.stderr:write(('FAIL %d/%d\n'):format(#failures, count))
   for _, f in ipairs(failures) do
