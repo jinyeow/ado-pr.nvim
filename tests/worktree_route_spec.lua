@@ -28,7 +28,7 @@ do
     'branch refs/heads/main',
     '',
   }, '\n')
-  eq(worktree.parse_worktrees(single), { { path = '/home/me/repo', bare = false } }, 'parse: a single linked worktree')
+  eq(worktree.parse_worktrees(single), { { path = '/home/me/repo', bare = false, prunable = false } }, 'parse: a single linked worktree')
 
   local many = table.concat({
     'worktree /home/me/repo',
@@ -41,9 +41,28 @@ do
     '',
   }, '\n')
   eq(worktree.parse_worktrees(many), {
-    { path = '/home/me/repo', bare = false },
-    { path = '/home/me/repo-feature', bare = false },
+    { path = '/home/me/repo', bare = false, prunable = false },
+    { path = '/home/me/repo-feature', bare = false, prunable = false },
   }, 'parse: two worktrees')
+
+  -- A worktree whose directory was deleted without `git worktree remove` stays REGISTERED,
+  -- and git flags the record `prunable <reason>`. Treating it as live sends the adapter at a
+  -- nonexistent cwd, which vim.system raises on rather than returning a failed result.
+  local gone = table.concat({
+    'worktree /home/me/proj/main',
+    'HEAD 4444444444444444444444444444444444444444',
+    'branch refs/heads/main',
+    '',
+    'worktree /home/me/proj/prreview',
+    'HEAD 5555555555555555555555555555555555555555',
+    'detached',
+    'prunable gitdir file points to non-existent location',
+    '',
+  }, '\n')
+  eq(worktree.parse_worktrees(gone), {
+    { path = '/home/me/proj/main', bare = false, prunable = false },
+    { path = '/home/me/proj/prreview', bare = false, prunable = true },
+  }, 'parse: a deleted-on-disk worktree is flagged prunable')
 
   -- The bare-worktree layout (a `.bare/` dir plus one dir per branch) is a real setup for
   -- this plugin's users; `git worktree list` reports the bare repo as its own record. It is
@@ -59,14 +78,18 @@ do
     '',
   }, '\n')
   eq(worktree.parse_worktrees(bare), {
-    { path = '/home/me/proj/.bare', bare = true },
-    { path = '/home/me/proj/main', bare = false },
+    { path = '/home/me/proj/.bare', bare = true, prunable = false },
+    { path = '/home/me/proj/main', bare = false, prunable = false },
   }, 'parse: a bare record is kept, flagged bare')
 
   eq(worktree.parse_worktrees(''), {}, 'parse: empty output -> no entries')
   -- Windows paths come back with forward slashes from git, but a drive letter prefix; the
   -- parser must not choke on the colon.
-  eq(worktree.parse_worktrees('worktree C:/Users/me/repo\nbare\n'), { { path = 'C:/Users/me/repo', bare = true } }, 'parse: a Windows path with a drive letter')
+  eq(
+    worktree.parse_worktrees('worktree C:/Users/me/repo\nbare\n'),
+    { { path = 'C:/Users/me/repo', bare = true, prunable = false } },
+    'parse: a Windows path with a drive letter'
+  )
 end
 
 -- refs/heads/<name> -> <name>, so the plain route checks out a branch and not a local
@@ -79,7 +102,7 @@ do
 end
 
 local ENTRY = function(path)
-  return { path = path, bare = false }
+  return { path = path, bare = false, prunable = false }
 end
 
 -- Exactly one worktree: today's behavior, checkout in place. No target path is invented.
@@ -172,11 +195,89 @@ do
   )
 end
 
+-- A registered-but-deleted review worktree must read as ABSENT, so the adapter recreates it
+-- via `worktree add` rather than trying to run git inside a directory that isn't there.
+do
+  local prunable = ENTRY('/home/me/proj/prreview')
+  prunable.prunable = true
+  local decision = worktree.route({
+    worktrees = { ENTRY('/home/me/proj/main'), prunable },
+    current = '/home/me/proj/main',
+    review_worktree = 'prreview',
+  })
+  eq(decision, { route = 'detached-review', path = '/home/me/proj/prreview', exists = false }, 'route: a prunable review worktree is absent, not reusable')
+end
+
 -- An empty/unreadable topology is not silently treated as "plain": the adapter could not
 -- read `git worktree list`, so the routing question was never actually answered.
 do
   local decision, err = worktree.route({ worktrees = {}, current = '/home/me/repo', review_worktree = 'prreview' })
   ok(decision == nil and err ~= nil, 'route: an empty worktree list is an error, not an implicit plain route', tostring(err))
+end
+
+-- One adapter case lives here rather than in tests/review_worktree_spec.lua because it is
+-- the other half of the prunable-entry fix and only makes sense next to it: routing a
+-- prunable entry to "absent" is not enough on its own, since git REFUSES `worktree add` at a
+-- path it still has registered ("is a missing but already registered worktree"). The stale
+-- registration has to be cleared first.
+do
+  require('ado-pr.config').setup({ organization = 'https://dev.azure.com/Org', project = 'My Project', review_worktree = 'prreview' })
+
+  local calls = {}
+  local real_system = vim.system
+  vim.system = function(cmd, opts)
+    table.insert(calls, cmd)
+    local args, first = {}, 2
+    while cmd[first] == '-c' do
+      first = first + 2
+    end
+    for j = first, #cmd do
+      table.insert(args, cmd[j])
+    end
+    local stdout = ''
+    if args[1] == 'worktree' and args[2] == 'list' then
+      stdout = table.concat({
+        'worktree /fake/proj/main',
+        'branch refs/heads/main',
+        '',
+        'worktree /fake/proj/prreview',
+        'detached',
+        'prunable gitdir file points to non-existent location',
+        '',
+      }, '\n')
+    elseif args[1] == 'rev-parse' then
+      stdout = '/fake/proj/main\n'
+    end
+    return {
+      wait = function()
+        return { code = 0, stdout = stdout, stderr = '' }
+      end,
+    }
+  end
+
+  local path, err = worktree.checkout('refs/heads/pr-branch', 'deadbeef', '/fake/proj/main')
+  vim.system = real_system
+
+  local function index_of(subcommand, second)
+    for i, cmd in ipairs(calls) do
+      if vim.tbl_contains(cmd, subcommand) and (not second or vim.tbl_contains(cmd, second)) then
+        return i
+      end
+    end
+  end
+  local prune_idx, add_idx = index_of('prune'), index_of('worktree', 'add')
+  ok(path == '/fake/proj/prreview' and err == nil, 'checkout: a prunable review worktree still resolves to its path', tostring(err))
+  ok(prune_idx ~= nil, 'checkout: the stale registration is pruned')
+  if prune_idx then
+    ok(
+      vim.deep_equal(calls[prune_idx], { 'git', '-c', 'submodule.recurse=false', 'worktree', 'prune' }),
+      'checkout: prune argv keeps the submodule opt-out',
+      vim.inspect(calls[prune_idx])
+    )
+  end
+  ok(add_idx ~= nil, 'checkout: the review worktree is recreated')
+  ok(prune_idx and add_idx and prune_idx < add_idx, 'checkout: pruned before adding, or the add would be refused')
+  ok(index_of('--detach', 'checkout') == nil, 'checkout: git is never run inside the missing directory')
 end
 
 if #failures > 0 then

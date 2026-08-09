@@ -41,18 +41,29 @@ local function is_absolute(path)
   return path:match('^/') ~= nil or path:match('^%a:[/\\]') ~= nil
 end
 
--- Pure. `git worktree list --porcelain` -> { { path, bare }, ... } in listing order. Records
--- are blank-line separated; only the `worktree <path>` line and the `bare` marker matter to
--- the routing decision, so the HEAD/branch/detached lines are skipped.
+-- Pure. `git worktree list --porcelain` -> { { path, bare, prunable }, ... } in listing
+-- order. Records are blank-line separated; the HEAD/branch lines carry nothing the routing
+-- decision needs and are skipped.
+--
+-- `prunable <reason>` is git's marker for a worktree that is still REGISTERED but whose
+-- directory is gone -- what a review worktree deleted by hand rather than by
+-- `git worktree remove` looks like. It is kept because such an entry must not be treated as
+-- a live target: routing into it would spawn git with a nonexistent cwd, which vim.system
+-- raises on (an unhandled stack trace) instead of returning a failed result this module
+-- could report.
 function M.parse_worktrees(stdout)
   local entries = {}
   for _, line in ipairs(vim.split(stdout or '', '\n', { plain = true })) do
     line = vim.trim(line)
     local path = line:match('^worktree (.+)$')
     if path then
-      table.insert(entries, { path = path, bare = false })
-    elseif line == 'bare' and #entries > 0 then
-      entries[#entries].bare = true
+      table.insert(entries, { path = path, bare = false, prunable = false })
+    elseif #entries > 0 then
+      if line == 'bare' then
+        entries[#entries].bare = true
+      elseif line:match('^prunable') then
+        entries[#entries].prunable = true
+      end
     end
   end
   return entries
@@ -104,9 +115,11 @@ function M.route(opts)
   -- finds it in the listing and the adapter checks out into it -- and it is indistinguishable
   -- by path from a user who pointed `review_worktree` at their own worktree, so the reuse
   -- reading wins.
+  -- A prunable entry is deliberately NOT "exists": its directory is gone, so the only way to
+  -- get a usable worktree there is to recreate it, exactly as for a path git never knew.
   local exists = false
   for _, entry in ipairs(worktrees) do
-    if normalize(entry.path) == target then
+    if normalize(entry.path) == target and not entry.prunable then
       exists = true
     end
   end
@@ -143,8 +156,9 @@ function M.checkout(source_ref, head, cwd)
   end
 
   local config = require('ado-pr.config')
+  local entries = M.parse_worktrees(lres.stdout)
   local decision, derr = M.route({
-    worktrees = M.parse_worktrees(lres.stdout),
+    worktrees = entries,
     current = vim.trim(tres.stdout or ''),
     review_worktree = config.get().review_worktree,
   })
@@ -170,6 +184,23 @@ function M.checkout(source_ref, head, cwd)
       return nil, err
     end
   else
+    -- `worktree add` refuses a path git still has registered ("is a missing but already
+    -- registered worktree"), which is exactly the state a prunable entry describes -- so the
+    -- stale registration is cleared first, and ONLY when the listing actually reported one.
+    -- Prune is repo-wide, but only in the sense that it drops admin data for worktrees whose
+    -- directories are already gone; it never touches a live one.
+    local stale = false
+    for _, entry in ipairs(entries) do
+      if entry.prunable then
+        stale = true
+      end
+    end
+    if stale then
+      local pruned, perr = run('git worktree prune', { 'worktree', 'prune' }, cwd)
+      if not pruned then
+        return nil, perr
+      end
+    end
     local ok, err = run('git worktree add --detach ' .. decision.path, { 'worktree', 'add', '--detach', decision.path, head }, cwd)
     if not ok then
       return nil, err
