@@ -613,6 +613,28 @@ do
   ok(has_level(vim.log.levels.ERROR), 'select_iteration, DiffviewOpen throws: notifies ERROR', vim.inspect(notifications))
 end
 
+-- M.open opens a diff too, and does it AFTER relocating Neovim into the review worktree, so
+-- it needs the same guard: an operational DiffviewOpen failure must restore the cwd, report,
+-- and leave the previous active-PR state alone rather than half-committing this one. (The
+-- relocation leg itself is covered in tests/review_worktree_spec.lua -- every case in THIS
+-- file stays on the plain in-place route, where target == cwd and no chdir happens.)
+do
+  reset()
+  state.set({ id = 'previous-pr', repositoryId = 'previous-repo', project = 'previous' })
+  local cwd_before = vim.fn.getcwd()
+  cmd_error_on = 'DiffviewOpen'
+
+  local call_ok = pcall(open_pr)
+  cmd_error_on = nil
+
+  ok(call_ok, 'open, DiffviewOpen throws: error is handled, not propagated to the caller')
+  eq(vim.fn.getcwd(), cwd_before, 'open, DiffviewOpen throws: cwd left at the pre-open value')
+  eq(state.get().id, 'previous-pr', 'open, DiffviewOpen throws: active-PR state not captured')
+  ok(#set_threads_calls == 0, 'open, DiffviewOpen throws: threads not loaded')
+  ok(#view_calls == 0, 'open, DiffviewOpen throws: follower pane not attached')
+  ok(has_level(vim.log.levels.ERROR), 'open, DiffviewOpen throws: notifies ERROR', vim.inspect(notifications))
+end
+
 -- ---------------------------------------------------------------------------
 -- Setting an override while browsing an iteration window exits back to Full-PR view
 -- ---------------------------------------------------------------------------

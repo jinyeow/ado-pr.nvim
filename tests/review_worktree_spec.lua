@@ -40,6 +40,7 @@ local HEAD_SHA = 'deadbeef'
 
 local calls, notifications
 local worktree_list_result, worktree_add_result, detach_result, diff_raw_result, chdirs
+local cmd_error_on
 local review_worktree_exists
 -- Where the command is run from, per case: the invoking worktree normally, but the review
 -- worktree itself for the second-checkout-in-a-session case (the first routed checkout
@@ -107,6 +108,12 @@ local function stub_all()
   end
   vim.cmd = function(c)
     table.insert(calls, { kind = 'cmd', cmd = c })
+    -- Substring of the ex-command to throw on, or nil for "none throws" -- simulates an
+    -- operational Diffview failure (a DiffviewOpen that errors even though diffview.nvim IS
+    -- installed), which is a different failure mode from a missing diffview.nvim.
+    if cmd_error_on and c:find(cmd_error_on, 1, true) then
+      error('Diffview: ' .. c .. ' failed')
+    end
   end
   vim.notify = function(msg, level)
     table.insert(notifications, { msg = msg, level = level })
@@ -138,6 +145,7 @@ local function reset(opts)
   worktree_add_result = opts.worktree_add_result or { code = 0, stdout = '', stderr = '' }
   detach_result = opts.detach_result or { code = 0, stdout = '', stderr = '' }
   diff_raw_result = opts.diff_raw_result or { code = 0, stdout = '', stderr = '' }
+  cmd_error_on = nil
 end
 
 local function find(pred)
@@ -278,6 +286,24 @@ for _, case in ipairs({
     return c.kind == 'cmd'
   end) == nil, 'failure (' .. case.label .. '): no diff opens')
   ok(state.get() and state.get().id == 'previous-pr', 'failure (' .. case.label .. '): active-PR state left untouched', vim.inspect(state.get()))
+end
+
+-- The diff open is the one step that runs AFTER the relocation, so an operational Diffview
+-- failure there is the only way the user can end up stranded in the review worktree. It must
+-- put them back in the invoking worktree, report at ERROR, and leave the previous active-PR
+-- state in place -- the same guard select_iteration and reopen_full_view already have.
+do
+  state.set({ id = 'previous-pr', repositoryId = 'previous-repo', project = 'previous' })
+  reset()
+  cmd_error_on = 'DiffviewOpen'
+
+  local call_ok = pcall(review.open, 49)
+  cmd_error_on = nil
+
+  ok(call_ok, 'diff-open failure: error is handled, not propagated to the caller')
+  ok(vim.deep_equal(chdirs, { '/fake/proj/prreview', INVOKING }), 'diff-open failure: the user is relocated back to the invoking worktree', vim.inspect(chdirs))
+  ok(state.get() and state.get().id == 'previous-pr', 'diff-open failure: active-PR state left untouched', vim.inspect(state.get()))
+  ok(level_msg(vim.log.levels.ERROR) ~= nil, 'diff-open failure: notifies at ERROR', vim.inspect(notifications))
 end
 
 -- A submodule pointer change is reported once, at INFO, after the diff is open -- the

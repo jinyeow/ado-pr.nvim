@@ -292,14 +292,24 @@ function M.open(id)
   -- diffview resolves its revspec against Neovim's cwd, so a review routed into another
   -- worktree has to move there. Done only once every step that can still fail has succeeded,
   -- so no aborted review leaves the user relocated.
-  if target ~= cwd then
+  local relocated = target ~= cwd
+  if relocated then
     vim.fn.chdir(target)
   end
   local has_diffview = pcall(require, 'diffview')
-  if has_diffview then
-    vim.cmd('DiffviewOpen ' .. base .. '...HEAD')
-  else
-    vim.cmd('Git difftool ' .. base .. '...HEAD') -- vim-fugitive fallback
+  -- pcall'd for the same reason select_iteration and reopen_full_view pcall their own opens:
+  -- the diff open can fail operationally even with diffview.nvim installed. Here it is also
+  -- the only step that runs AFTER the relocation, so the failure path has to undo that too --
+  -- otherwise the user is left sitting in the review worktree with no diff, while
+  -- capture_context (below) never ran and the active-PR state still names the previous PR.
+  local diff_cmd = has_diffview and ('DiffviewOpen ' .. base .. '...HEAD') or ('Git difftool ' .. base .. '...HEAD') -- vim-fugitive fallback
+  local opened, derr = pcall(vim.cmd, diff_cmd)
+  if not opened then
+    if relocated then
+      vim.fn.chdir(cwd)
+    end
+    vim.notify(('ado-pr: could not open the diff against %s: %s'):format(base, tostring(derr)), vim.log.levels.ERROR)
+    return
   end
   -- Only now that the diff has actually opened does the active-PR state
   -- (which :AdoPrComment relies on) switch to this PR.
