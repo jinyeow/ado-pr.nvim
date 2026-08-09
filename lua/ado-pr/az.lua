@@ -53,10 +53,10 @@ local function az_cmdline(args)
       local bad = arg:match(CMD_METACHARS)
       if bad then
         return nil,
-          ('refusing to run az: argument "%s" contains the cmd.exe metacharacter "%s". On Windows az is spawned via cmd.exe, which would re-parse it as a command. Check the organization/project/repository (auto-detected from this repo\'s git remote) and set it explicitly via :AdoPrSetScope.'):format(
-            arg,
-            bad
-          )
+          ('refusing to run az: argument "%s" contains the cmd.exe metacharacter "%s". '):format(arg, bad)
+            .. 'On Windows az is spawned via cmd.exe, which would re-parse it as a command. '
+            .. "Check the organization/project/repository (auto-detected from this repo's git remote) "
+            .. 'and set it explicitly via :AdoPrSetScope.'
       end
     end
   end
