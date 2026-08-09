@@ -207,6 +207,33 @@ do
   ok(leftover == nil, 'injection: post_thread removes its tempfile on the rejection path', tmp)
 end
 
+-- The guard also fires on the plugin's OWN `--in-file` tempfile path: post_thread routes
+-- `vim.fn.tempname()` through az_cmdline, so a %TEMP% under e.g. `C:\Users\R&D\...` is
+-- rejected exactly like a malicious scope -- correctly (the path still reaches cmd.exe's
+-- re-parser), but permanently: no setup()/:AdoPrSetScope edit can ever clear it. The
+-- remediation must therefore name the file-path case too, not prescribe scope config alone.
+do
+  az.az_argv = WIN_ARGV
+  config.setup({ organization = 'https://dev.azure.com/Org', api_version = '7.1' })
+  stub_system()
+  -- A real, writable directory whose path carries `&`, so post_thread's io.open succeeds
+  -- and the rejection is provably the guard's, not an earlier tempfile-write failure.
+  local real_tempname = vim.fn.tempname
+  local dir = real_tempname() .. '_R&D'
+  vim.fn.mkdir(dir, 'p')
+  vim.fn.tempname = function()
+    return dir .. '/body.json'
+  end
+  local ctx = { id = 5, repositoryId = 'repo-guid', project = 'Proj' }
+  local anchor = { filePath = '/src/foo.lua', line_start = 1, line_end = 1, side = 'right', col_start = 1, col_end = 2 }
+  local thread_id, err = az.post_thread(ctx, anchor, 'hi')
+  vim.fn.tempname = real_tempname
+  vim.fn.delete(dir, 'rf')
+  ok(thread_id == nil and err ~= nil and err:find('&', 1, true) ~= nil, 'remediation: a tempfile path containing & is rejected, naming &', tostring(err))
+  ok(err ~= nil and err:find('TEMP', 1, true) ~= nil, 'remediation: the error names the file-path fix (TEMP/TMP), not scope config alone', tostring(err))
+  ok(#spawned == 0, 'remediation: the metachar tempfile path never spawns', vim.inspect(spawned))
+end
+
 -- Regression guard for the bug az.lua:14-21 already fixed: project names with spaces are
 -- routine in ADO ('TSC Cloud Platform Engineering') and MUST still spawn. A guard that
 -- over-rejects would silently re-break the case that forced the cmd.exe wrapper in.

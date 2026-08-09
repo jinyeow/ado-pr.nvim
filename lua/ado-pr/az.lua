@@ -83,11 +83,15 @@ local function az_cmdline(args)
         -- No provenance claim: this sees only a flat argv, so it cannot know whether the value
         -- came from an explicit setup(), a session override, or auto-detection -- and setup()
         -- outranks :AdoPrSetScope, so prescribing the latter alone could never clear the error.
+        -- Nor is the value necessarily a scope at all: post_thread's `--in-file` tempfile path
+        -- (vim.fn.tempname(), derived from %TEMP%) flows through here too, and no scope edit
+        -- can ever clear a rejection caused by that path.
         return nil,
           ('refusing to run az: argument "%s" contains the cmd.exe metacharacter "%s". '):format(arg, bad)
             .. 'On Windows az is spawned via cmd.exe, which would re-parse it as a command. '
-            .. 'Check the organization/project/repository and correct it where it is set: '
-            .. 'your setup() config or :AdoPrSetScope.'
+            .. 'If it is an organization/project/repository, correct it where it is set: '
+            .. 'your setup() config or :AdoPrSetScope. If it is a file path, point your '
+            .. 'TEMP/TMP environment variables at a directory without these characters.'
       end
     end
   end
