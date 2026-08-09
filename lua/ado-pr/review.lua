@@ -1,5 +1,5 @@
--- Checkout a PR into the current (review) worktree, open its diff, and post
--- inline comments against the diff.
+-- Checkout a PR (into the current worktree, or a dedicated detached review worktree --
+-- worktree.lua routes), open its diff, and post inline comments against the diff.
 local M = {}
 
 local az = require('ado-pr.az')
@@ -7,7 +7,9 @@ local anchor = require('ado-pr.anchor')
 local config = require('ado-pr.config')
 local signs = require('ado-pr.signs')
 local resolved_threads = require('ado-pr.resolved_threads')
+local submodule = require('ado-pr.submodule')
 local view = require('ado-pr.view')
+local worktree = require('ado-pr.worktree')
 local state = require('ado-pr.state')
 
 -- Record the active-PR context so :AdoPrComment knows which PR/repo to post to.
@@ -76,13 +78,15 @@ end
 -- of the most common reasons a new iteration exists at all), and both diffview and
 -- signs.lua's self-computed `git diff` need the object locally. No silent fallback to the
 -- full view on failure -- the caller surfaces this as an actionable ERROR naming the
--- iteration and sha (AGENTS.md: no silent fallback). Returns (true|nil, err|nil).
+-- iteration and sha (AGENTS.md: no silent fallback). The fetch carries the same
+-- `-c submodule.recurse=false` guard as every other fetch here (see fetch_target_ref).
+-- Returns (true|nil, err|nil).
 local function ensure_commit(cwd, sha, label)
   local check = vim.system({ 'git', 'cat-file', '-e', sha .. '^{commit}' }, { text = true, cwd = cwd }):wait()
   if check.code == 0 then
     return true
   end
-  local fetch = vim.system({ 'git', 'fetch', 'origin', sha }, { text = true, cwd = cwd }):wait()
+  local fetch = vim.system({ 'git', '-c', 'submodule.recurse=false', 'fetch', 'origin', sha }, { text = true, cwd = cwd }):wait()
   if fetch.code ~= 0 then
     local detail = fetch.stderr ~= '' and fetch.stderr or ('exit ' .. fetch.code)
     return nil, ('commit %s for %s not found locally and could not be fetched: %s'):format(sha:sub(1, 8), label, detail)
@@ -167,11 +171,16 @@ local FETCH_RETRIES = 3
 -- Run `git fetch origin <target_ref>` in cwd, retrying on failure (and
 -- guarding against vim.system itself erroring on a spawn failure). Warns on
 -- every failed attempt but the last; returns the final result either way.
+-- `-c submodule.recurse=false` mirrors the guard worktree.lua puts on every checkout: git's
+-- fetch.recurseSubmodules defaults to on-demand (governed by submodule.recurse when set), so
+-- a fetch that moves an initialized-but-unreachable submodule's pointer fails the WHOLE fetch
+-- and blocks the review here, before the checkout's own guard ever runs
+-- (docs/specs/pr-checkout-robustness.md).
 local function fetch_target_ref(target_ref, cwd)
   local fetch
   for attempt = 1, FETCH_RETRIES do
     local call_ok, result = pcall(function()
-      return vim.system({ 'git', 'fetch', 'origin', target_ref }, { text = true, cwd = cwd }):wait()
+      return vim.system({ 'git', '-c', 'submodule.recurse=false', 'fetch', 'origin', target_ref }, { text = true, cwd = cwd }):wait()
     end)
     fetch = call_ok and result or { code = -1, stdout = '', stderr = tostring(result) }
     if fetch.code == 0 then
@@ -213,11 +222,29 @@ local function resolve_base(pr, cwd)
   return resolve_ref(target_ref, cwd)
 end
 
+-- Report the PR's submodule pointer changes, if any, as one INFO line. The checkout never
+-- initializes submodules (worktree.lua), so a moved pointer is a real change this diff view
+-- cannot show -- saying so beats silently missing it. Never aborts: the diff is already open
+-- by the time this runs, so a failed `git diff` warns and the review continues, the same way
+-- a failed thread fetch does.
+local function notify_submodule_changes(base, cwd)
+  local res = vim.system({ 'git', 'diff', '--raw', base .. '...HEAD' }, { text = true, cwd = cwd }):wait()
+  if res.code ~= 0 then
+    local detail = (res.stderr and res.stderr ~= '') and vim.trim(res.stderr) or ('exit ' .. res.code)
+    vim.notify('ado-pr: could not check for submodule pointer changes: ' .. detail, vim.log.levels.WARN)
+    return
+  end
+  local notice = submodule.notice(submodule.parse_changes(res.stdout))
+  if notice then
+    vim.notify('ado-pr: ' .. notice, vim.log.levels.INFO)
+  end
+end
+
 function M.open(id)
   local cwd = vim.fn.getcwd()
   -- Resolved (setup() or auto-detected -- config.resolve_organization/resolve_project) BEFORE
-  -- checkout, which mutates the worktree: a repo with no/ambiguous ADO remote match must fail
-  -- loud here, not after `az repos pr checkout` has already switched the working branch.
+  -- the checkout, which mutates a worktree: a repo with no/ambiguous ADO remote match must
+  -- fail loud here, not once a branch has already been switched or a worktree created.
   local org, oerr = config.resolve_organization()
   if not org then
     vim.notify('ado-pr: ' .. oerr, vim.log.levels.ERROR)
@@ -228,31 +255,65 @@ function M.open(id)
     vim.notify('ado-pr: ' .. pjerr, vim.log.levels.ERROR)
     return
   end
-  local ok, err = az.checkout(id)
-  if not ok then
-    vim.notify('ado-pr: checkout failed: ' .. err, vim.log.levels.ERROR)
-    return
-  end
+  -- The PR payload comes FIRST now, ahead of the checkout: the checkout is an explicit fetch
+  -- of `sourceRefName` plus a git checkout the plugin controls (docs/specs/
+  -- pr-checkout-robustness.md), not an opaque `az repos pr checkout`, so it needs the source
+  -- branch from the payload. Nothing has been mutated yet on this path, so a failure here
+  -- leaves both the worktree and the active-PR state untouched.
   local pr, perr = az.show_pr(id)
   if not pr then
     vim.notify('ado-pr: could not load PR !' .. id .. ' details: ' .. perr, vim.log.levels.ERROR)
-    state.clear()
     return
   end
-  local base, berr = resolve_base(pr, cwd)
+  local source_ref = pr.sourceRefName
+  if not source_ref or source_ref == '' then
+    vim.notify('ado-pr: PR payload missing sourceRefName', vim.log.levels.ERROR)
+    return
+  end
+  -- Fetched and resolved to a SHA in the INVOKING worktree, then handed to worktree.checkout
+  -- as a commit: FETCH_HEAD is per-worktree state (a fetch here is invisible to a
+  -- `rev-parse FETCH_HEAD` in the review worktree), while objects are shared across all of
+  -- them, so a SHA is the one form that survives the crossing.
+  local head, herr = resolve_ref(source_ref, cwd)
+  if not head then
+    vim.notify('ado-pr: could not fetch the PR source branch: ' .. herr, vim.log.levels.ERROR)
+    return
+  end
+  local target, cerr = worktree.checkout(source_ref, head, cwd)
+  if not target then
+    vim.notify('ado-pr: checkout failed: ' .. cerr, vim.log.levels.ERROR)
+    return
+  end
+  local base, berr = resolve_base(pr, target)
   if not base then
     vim.notify('ado-pr: ' .. berr, vim.log.levels.ERROR)
     return
   end
+  -- diffview resolves its revspec against Neovim's cwd, so a review routed into another
+  -- worktree has to move there. Done only once every step that can still fail has succeeded,
+  -- so no aborted review leaves the user relocated.
+  local relocated = target ~= cwd
+  if relocated then
+    vim.fn.chdir(target)
+  end
   local has_diffview = pcall(require, 'diffview')
-  if has_diffview then
-    vim.cmd('DiffviewOpen ' .. base .. '...HEAD')
-  else
-    vim.cmd('Git difftool ' .. base .. '...HEAD') -- vim-fugitive fallback
+  -- pcall'd for the same reason select_iteration and reopen_full_view pcall their own opens:
+  -- the diff open can fail operationally even with diffview.nvim installed. Here it is also
+  -- the only step that runs AFTER the relocation, so the failure path has to undo that too --
+  -- otherwise the user is left sitting in the review worktree with no diff, while
+  -- capture_context (below) never ran and the active-PR state still names the previous PR.
+  local diff_cmd = has_diffview and ('DiffviewOpen ' .. base .. '...HEAD') or ('Git difftool ' .. base .. '...HEAD') -- vim-fugitive fallback
+  local opened, derr = pcall(vim.cmd, diff_cmd)
+  if not opened then
+    if relocated then
+      vim.fn.chdir(cwd)
+    end
+    vim.notify(('ado-pr: could not open the diff against %s: %s'):format(base, tostring(derr)), vim.log.levels.ERROR)
+    return
   end
   -- Only now that the diff has actually opened does the active-PR state
   -- (which :AdoPrComment relies on) switch to this PR.
-  capture_context(id, pr, base, cwd, project)
+  capture_context(id, pr, base, target, project)
 
   wire_threads(state.get(), nil)
   -- The follower pane depends on Diffview window/scene APIs (and its teardown
@@ -267,6 +328,7 @@ function M.open(id)
   if pr_level > 0 then
     vim.notify(('ado-pr: %d PR-level thread%s'):format(pr_level, pr_level == 1 and '' or 's'), vim.log.levels.INFO)
   end
+  notify_submodule_changes(base, target)
 end
 
 -- Enumerate the active PR's iterations and offer them for selection (fzf-lua, mirroring

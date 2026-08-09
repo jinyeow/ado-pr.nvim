@@ -9,6 +9,11 @@ local defaults = {
   project = nil, -- e.g. 'TSC Cloud Platform Engineering'
   repository = nil, -- e.g. 'T2.ServiceCatalogue'
   api_version = '7.1', -- ADO REST api-version for `az devops invoke`
+  -- Dedicated DETACHED worktree a PR checkout is routed through when the repo already has
+  -- other worktrees (docs/specs/pr-checkout-robustness.md -- worktree.lua). A bare name is
+  -- placed next to the invoking worktree; an absolute path is used as-is. Unused in a plain
+  -- single-worktree clone, which still checks out in place.
+  review_worktree = 'prreview',
   pane_height = 14, -- thread follower pane split height, in lines (view.lua)
   wrap_width = 76, -- thread follower pane comment wrap width, in characters (view.lua)
   keymaps = {

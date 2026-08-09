@@ -132,25 +132,65 @@ local function stub_system()
   vim.system = function(cmd, opts)
     table.insert(calls, { kind = 'system', cmd = cmd, opts = opts })
     if cmd[1] == 'git' then
-      if cmd[2] == 'fetch' and cmd[3] == 'origin' and cmd[4] == (fetch_result and fetch_result.target_ref) then
+      -- Both halves of review.open prefix their git calls with `-c submodule.recurse=false`
+      -- (worktree.lua's checkout, review.lua's fetches). Strip any leading `-c <option>`
+      -- pairs so every shape dispatches on the same subcommand token. Single-
+      -- worktree topology throughout, so every case here stays on the plain (in-place)
+      -- checkout route; the detached route has its own spec, tests/review_worktree_spec.lua.
+      local args, first = {}, 2
+      while cmd[first] == '-c' do
+        first = first + 2
+      end
+      for j = first, #cmd do
+        table.insert(args, cmd[j])
+      end
+      if args[1] == 'worktree' then
         return {
           wait = function()
-            return fetch_result
+            return { code = 0, stdout = 'worktree ' .. vim.fn.getcwd():gsub('\\', '/') .. '\nbranch refs/heads/main\n', stderr = '' }
           end,
         }
-      elseif cmd[2] == 'rev-parse' then
+      elseif args[1] == 'rev-parse' and args[2] == '--show-toplevel' then
+        return {
+          wait = function()
+            return { code = 0, stdout = vim.fn.getcwd() .. '\n', stderr = '' }
+          end,
+        }
+      elseif args[1] == 'rev-parse' and (args[2] == '--verify' or args[2] == 'HEAD') then
+        -- `--verify`: the PR branch already exists locally. `HEAD`: where the checkout
+        -- landed, which the checkout compares against the fetched PR head -- the same
+        -- `revparse_result` slot, so the two always agree on the happy path.
         return {
           wait = function()
             return revparse_result
           end,
         }
-      elseif cmd[2] == 'cat-file' then
+      elseif args[1] == 'checkout' or args[1] == 'diff' then
+        return {
+          wait = function()
+            return checkout_result
+          end,
+        }
+      end
+      if args[1] == 'fetch' and args[2] == 'origin' and args[3] == (fetch_result and fetch_result.target_ref) then
+        return {
+          wait = function()
+            return fetch_result
+          end,
+        }
+      elseif args[1] == 'rev-parse' then
+        return {
+          wait = function()
+            return revparse_result
+          end,
+        }
+      elseif args[1] == 'cat-file' then
         return {
           wait = function()
             return cat_file_result
           end,
         }
-      elseif cmd[2] == 'fetch' then -- ensure_commit's `git fetch origin <sha>`
+      elseif args[1] == 'fetch' then -- ensure_commit's `git fetch origin <sha>`
         return {
           wait = function()
             return git_fetch_sha_result
@@ -159,13 +199,7 @@ local function stub_system()
       end
       error('unexpected git subcommand: ' .. vim.inspect(cmd))
     end
-    if vim.tbl_contains(cmd, 'checkout') then
-      return {
-        wait = function()
-          return checkout_result
-        end,
-      }
-    elseif vim.tbl_contains(cmd, 'show') then
+    if vim.tbl_contains(cmd, 'show') then
       return {
         wait = function()
           return show_result
@@ -234,6 +268,7 @@ local function reset(opts)
     stdout = vim.json.encode({
       repository = { id = 'repo-guid', project = { name = 'My Project' } },
       targetRefName = 'refs/heads/main',
+      sourceRefName = 'refs/heads/pr-branch',
     }),
     stderr = '',
   }

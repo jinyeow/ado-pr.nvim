@@ -62,36 +62,66 @@ end
 -- (fetch before diff) is assertable, not just presence.
 local calls
 local checkout_result, show_result, fetch_result, revparse_result, threads_result
+-- The local branch's current tip (`rev-parse --verify --quiet refs/heads/<branch>`) and the
+-- ff-ability verdict (`merge-base --is-ancestor <tip> <head>`, exit 0 = ancestor,
+-- 1 = diverged), so the at-head / stale / diverged arms of checkout_branch are all reachable.
+local verify_result, is_ancestor_result, merge_result
+
+-- The git argv with any leading `-c <option>` pairs dropped, so the dispatch below sees the
+-- subcommand whether the caller is worktree.lua (which always prefixes
+-- `-c submodule.recurse=false`) or review.lua's own `git fetch`/`rev-parse`/`diff`.
+local function git_args(cmd)
+  local args, i = {}, 2
+  while cmd[i] == '-c' do
+    i = i + 2
+  end
+  for j = i, #cmd do
+    table.insert(args, cmd[j])
+  end
+  return args
+end
+
+local function waits(result)
+  return {
+    wait = function()
+      return result
+    end,
+  }
+end
 
 local real_system = vim.system
 local function stub_system()
   vim.system = function(cmd, opts)
     table.insert(calls, { kind = 'system', cmd = cmd, opts = opts })
     if cmd[1] == 'git' then
-      if cmd[2] == 'fetch' then
-        return {
-          wait = function()
-            return fetch_result
-          end,
-        }
-      elseif cmd[2] == 'rev-parse' then
-        return {
-          wait = function()
-            return revparse_result
-          end,
-        }
+      local args = git_args(cmd)
+      if args[1] == 'fetch' then
+        return waits(fetch_result)
+      elseif args[1] == 'rev-parse' and args[2] == 'FETCH_HEAD' then
+        return waits(revparse_result)
+      elseif args[1] == 'rev-parse' and args[2] == '--show-toplevel' then
+        -- Single-worktree topology throughout this file: every case here stays on the plain
+        -- (in-place) route, so the review never relocates and the cwd assertions below hold.
+        -- The detached review-worktree route has its own spec, tests/review_worktree_spec.lua.
+        return waits({ code = 0, stdout = vim.fn.getcwd() .. '\n', stderr = '' })
+      elseif args[1] == 'rev-parse' and args[2] == '--verify' then
+        return waits(verify_result)
+      elseif args[1] == 'merge-base' then
+        return waits(is_ancestor_result)
+      elseif args[1] == 'merge' then
+        return waits(merge_result)
+      elseif args[1] == 'worktree' then
+        return waits({ code = 0, stdout = 'worktree ' .. vim.fn.getcwd():gsub('\\', '/') .. '\nbranch refs/heads/main\n', stderr = '' })
+      elseif args[1] == 'checkout' then
+        return waits(checkout_result)
+      elseif args[1] == 'diff' then
+        return waits({ code = 0, stdout = '', stderr = '' })
       end
       error('unexpected git subcommand: ' .. vim.inspect(cmd))
     end
     -- az goes through cmd.exe /d /c az.cmd on win32, bare az elsewhere (az.lua);
     -- dispatch on subcommand token, not argv[1], so this test is platform-agnostic.
-    if vim.tbl_contains(cmd, 'checkout') then
-      return {
-        wait = function()
-          return checkout_result
-        end,
-      }
-    elseif vim.tbl_contains(cmd, 'show') then
+    if vim.tbl_contains(cmd, 'show') then
       return {
         wait = function()
           return show_result
@@ -132,11 +162,19 @@ local function reset(opts)
   stub_cmd()
   stub_notify()
   checkout_result = { code = 0, stdout = '', stderr = '' }
+  -- Default: the local branch already sits at the fetched PR head (revparse_result below),
+  -- i.e. the common re-review case that must stay a plain `git checkout <branch>`.
+  verify_result = (opts and opts.verify_result) or { code = 0, stdout = 'deadbeef\n', stderr = '' }
+  is_ancestor_result = (opts and opts.is_ancestor_result) or { code = 0, stdout = '', stderr = '' }
+  merge_result = (opts and opts.merge_result) or { code = 0, stdout = '', stderr = '' }
   show_result = {
     code = 0,
     stdout = vim.json.encode({
       repository = { id = 'repo-guid', project = { name = 'My Project' } },
       targetRefName = (opts and opts.target_ref) or 'refs/heads/main',
+      -- The checkout is now an explicit fetch of this ref plus a git checkout the plugin
+      -- controls, so the payload must carry the source branch.
+      sourceRefName = (opts and opts.source_ref) or 'refs/heads/pr-branch',
     }),
     stderr = '',
   }
@@ -178,11 +216,44 @@ do
   reset({ target_ref = 'refs/heads/develop' })
   review.open(99)
 
+  -- Two fetches now: the PR's SOURCE branch (what gets checked out) and its target ref (the
+  -- diff base). The source one comes first -- the checkout needs it.
+  local source_fetch_idx = index_of(function(c)
+    return c.kind == 'system' and c.cmd[1] == 'git' and vim.tbl_contains(c.cmd, 'refs/heads/pr-branch')
+  end)
+  ok(source_fetch_idx ~= nil, 'happy: the PR source branch is fetched')
+  if source_fetch_idx then
+    ok(
+      -- Compared through git_args so a leading `-c <option>` guard on the fetch is not part
+      -- of the contract this assertion pins; the subcommand and its operands are.
+      vim.deep_equal(git_args(calls[source_fetch_idx].cmd), { 'fetch', 'origin', 'refs/heads/pr-branch' }),
+      'happy: source fetch argv',
+      vim.inspect(calls[source_fetch_idx].cmd)
+    )
+  end
+  -- The plain route checks the branch out in place -- no worktree is created.
+  local worktree_add_idx = index_of(function(c)
+    return c.kind == 'system' and c.cmd[1] == 'git' and vim.tbl_contains(c.cmd, 'worktree') and vim.tbl_contains(c.cmd, 'add')
+  end)
+  ok(worktree_add_idx == nil, 'happy: a single-worktree repo never creates a review worktree')
+  local checkout_idx = index_of(function(c)
+    return c.kind == 'system' and c.cmd[1] == 'git' and vim.tbl_contains(c.cmd, 'checkout')
+  end)
+  ok(checkout_idx ~= nil, 'happy: the branch is checked out in place')
+  if checkout_idx then
+    ok(vim.tbl_contains(calls[checkout_idx].cmd, 'pr-branch'), 'happy: checkout targets the PR branch', vim.inspect(calls[checkout_idx].cmd))
+    ok(
+      vim.tbl_contains(calls[checkout_idx].cmd, 'submodule.recurse=false'),
+      'happy: checkout opts out of submodule recursion',
+      vim.inspect(calls[checkout_idx].cmd)
+    )
+  end
+
   local fetch_idx = index_of(function(c)
-    return c.kind == 'system' and c.cmd[1] == 'git' and c.cmd[2] == 'fetch'
+    return c.kind == 'system' and c.cmd[1] == 'git' and vim.tbl_contains(c.cmd, 'refs/heads/develop')
   end)
   local revparse_idx = index_of(function(c)
-    return c.kind == 'system' and c.cmd[1] == 'git' and c.cmd[2] == 'rev-parse'
+    return c.kind == 'system' and c.cmd[1] == 'git' and c.cmd[2] == 'rev-parse' and c.cmd[3] == 'FETCH_HEAD'
   end)
   local diff_idx = index_of(function(c)
     return c.kind == 'cmd'
@@ -192,7 +263,7 @@ do
   if fetch_idx then
     local fetch_call = calls[fetch_idx]
     ok(
-      vim.deep_equal(fetch_call.cmd, { 'git', 'fetch', 'origin', 'refs/heads/develop' }),
+      vim.deep_equal(git_args(fetch_call.cmd), { 'fetch', 'origin', 'refs/heads/develop' }),
       'happy: fetch argv (remote + resolved target ref)',
       vim.inspect(fetch_call.cmd)
     )
@@ -248,14 +319,127 @@ do
   ok(vim.deep_equal(view_fns, { 'attach' }), 'happy: view attached', vim.inspect(view_fns))
 end
 
--- A show_pr failure aborts: no fetch, no diff, an ERROR notify.
+-- The plain route's existing-local-branch arm. `az repos pr checkout` (the command this
+-- replaced) did fetch -> checkout -> pull, so a stale-but-fast-forwardable local branch was
+-- silently brought up to the PR head and opened. These three cases pin that back, and pin
+-- that the ff-ability verdict is taken BEFORE anything mutates the worktree.
+local function git_call(subcommand, second)
+  return index_of(function(c)
+    return c.kind == 'system' and c.cmd[1] == 'git' and vim.tbl_contains(c.cmd, subcommand) and (not second or vim.tbl_contains(c.cmd, second))
+  end)
+end
+local function error_msg()
+  for _, n in ipairs(notifications) do
+    if n.level == vim.log.levels.ERROR then
+      return n.msg
+    end
+  end
+  return nil
+end
+
+-- (a) Already at the PR head: unchanged behavior -- a plain checkout, nothing merged.
+do
+  reset()
+  review.open(70)
+
+  local checkout_idx = git_call('checkout')
+  ok(checkout_idx ~= nil, 'at head: the existing branch is checked out')
+  if checkout_idx then
+    ok(
+      vim.deep_equal(calls[checkout_idx].cmd, { 'git', '-c', 'submodule.recurse=false', 'checkout', 'pr-branch' }),
+      'at head: a plain checkout, no -b',
+      vim.inspect(calls[checkout_idx].cmd)
+    )
+  end
+  ok(git_call('merge') == nil, 'at head: nothing is merged')
+  ok(git_call('merge-base') == nil, 'at head: no ff-ability check is needed')
+  ok(#cmd_calls() == 1, 'at head: the review opens', #cmd_calls())
+end
+
+-- (a') No local branch yet (`rev-parse --verify --quiet` exits 1): created at the PR head.
+-- Nothing to compare, so no ff-ability question arises.
+do
+  reset({ verify_result = { code = 1, stdout = '', stderr = '' } })
+  review.open(73)
+
+  local checkout_idx = git_call('checkout')
+  ok(checkout_idx ~= nil, 'no local branch: a branch is created')
+  if checkout_idx then
+    ok(
+      vim.deep_equal(calls[checkout_idx].cmd, { 'git', '-c', 'submodule.recurse=false', 'checkout', '-b', 'pr-branch', 'deadbeef' }),
+      'no local branch: created at the fetched PR head',
+      vim.inspect(calls[checkout_idx].cmd)
+    )
+  end
+  ok(git_call('merge-base') == nil, 'no local branch: no ff-ability check')
+  ok(git_call('merge') == nil, 'no local branch: nothing is merged')
+  ok(#cmd_calls() == 1, 'no local branch: the review opens', #cmd_calls())
+end
+
+-- (b) Stale but fast-forwardable: the branch is brought up to the PR head and the review
+-- opens, rather than aborting and telling the user to fix it by hand.
+do
+  reset({ verify_result = { code = 0, stdout = 'cafebabe\n', stderr = '' } })
+  review.open(71)
+
+  local ancestor_idx = git_call('merge-base')
+  ok(ancestor_idx ~= nil, 'stale: ff-ability is checked')
+  if ancestor_idx then
+    ok(
+      vim.deep_equal(calls[ancestor_idx].cmd, { 'git', '-c', 'submodule.recurse=false', 'merge-base', '--is-ancestor', 'cafebabe', 'deadbeef' }),
+      'stale: is-ancestor compares the branch tip against the PR head',
+      vim.inspect(calls[ancestor_idx].cmd)
+    )
+  end
+  local checkout_idx = git_call('checkout')
+  ok(checkout_idx ~= nil, 'stale: the branch is checked out')
+  ok(ancestor_idx and checkout_idx and ancestor_idx < checkout_idx, 'stale: ff-ability is decided before the worktree is mutated')
+
+  local merge_idx = git_call('merge')
+  ok(merge_idx ~= nil, 'stale: the branch is fast-forwarded to the PR head')
+  if merge_idx then
+    ok(
+      vim.deep_equal(calls[merge_idx].cmd, { 'git', '-c', 'submodule.recurse=false', 'merge', '--ff-only', 'deadbeef' }),
+      'stale: ff-only merge argv (never a merge commit, never a force-move)',
+      vim.inspect(calls[merge_idx].cmd)
+    )
+    ok(checkout_idx and checkout_idx < merge_idx, 'stale: checked out before merging')
+  end
+  ok(error_msg() == nil, 'stale: no error', tostring(error_msg()))
+  ok(#cmd_calls() == 1, 'stale: the review opens on the updated branch', #cmd_calls())
+  ok(state.get() and state.get().id == 71, 'stale: active-PR state set')
+end
+
+-- (c) Genuinely diverged (the branch tip is not an ancestor of the PR head, so --ff-only
+-- would refuse): abort fail-loud AND leave the worktree alone -- the verdict is taken before
+-- any checkout, so the user is never stranded on the stale branch.
+do
+  state.set({ id = 'previous-pr', repositoryId = 'previous-repo', project = 'previous' })
+  reset({ verify_result = { code = 0, stdout = 'cafebabe\n', stderr = '' }, is_ancestor_result = { code = 1, stdout = '', stderr = '' } })
+  review.open(72)
+
+  ok(git_call('checkout') == nil, 'diverged: the worktree is never switched onto the stale branch')
+  ok(git_call('merge') == nil, 'diverged: nothing is merged')
+  ok(#cmd_calls() == 0, 'diverged: DiffviewOpen never called')
+  local msg = error_msg()
+  ok(msg ~= nil, 'diverged: notifies at ERROR')
+  if msg then
+    ok(msg:find('pr-branch', 1, true) ~= nil, 'diverged: the ERROR names the branch', msg)
+    ok(msg:find('cafebabe', 1, true) ~= nil, 'diverged: the ERROR names the local tip', msg)
+    ok(msg:find('deadbeef', 1, true) ~= nil, 'diverged: the ERROR names the PR head', msg)
+  end
+  ok(state.get() and state.get().id == 'previous-pr', 'diverged: active-PR state left untouched', vim.inspect(state.get()))
+end
+
+-- A show_pr failure aborts: no fetch, no checkout, no diff, an ERROR notify. show_pr is now
+-- the FIRST call of the flow (the checkout needs its sourceRefName), so nothing at all
+-- follows it and the worktree is never touched.
 do
   reset()
   show_result = { code = 1, stdout = '', stderr = 'boom' }
   review.open(1)
 
-  -- checkout + the failing show_pr both ran; no fetch follows a failed show_pr.
-  ok(#system_calls() == 2, 'show_pr failure: checkout + show_pr ran, no fetch', #system_calls())
+  ok(#system_calls() == 1, 'show_pr failure: only the failing show_pr ran, no fetch or checkout', #system_calls())
   ok(#cmd_calls() == 0, 'show_pr failure: DiffviewOpen never called')
   local has_error = false
   for _, n in ipairs(notifications) do
@@ -294,7 +478,7 @@ do
 
   local fetch_attempts = 0
   for _, c in ipairs(system_calls()) do
-    if c.cmd[1] == 'git' and c.cmd[2] == 'fetch' then
+    if c.cmd[1] == 'git' and git_args(c.cmd)[1] == 'fetch' then
       fetch_attempts = fetch_attempts + 1
     end
   end
@@ -314,16 +498,18 @@ do
   ok(#cmd_calls() == 0, 'persistent fetch failure: DiffviewOpen never called')
 end
 
--- A missing targetRefName in the PR payload aborts before any fetch.
+-- A missing targetRefName in the PR payload aborts at base resolution: the source branch was
+-- already fetched and checked out by then (that step only needs sourceRefName), but no diff
+-- opens and the active-PR state does not switch.
 do
   state.set({ id = 'previous-pr', repositoryId = 'previous-repo', project = 'previous' })
   reset({ target_ref = '' })
   review.open(3)
 
-  local fetch_idx = index_of(function(c)
-    return c.kind == 'system' and c.cmd[1] == 'git' and c.cmd[2] == 'fetch'
+  local target_fetch_idx = index_of(function(c)
+    return c.kind == 'system' and c.cmd[1] == 'git' and vim.tbl_contains(c.cmd, 'refs/heads/main')
   end)
-  ok(fetch_idx == nil, 'missing targetRefName: no fetch issued')
+  ok(target_fetch_idx == nil, 'missing targetRefName: no target-ref fetch issued')
   ok(#cmd_calls() == 0, 'missing targetRefName: DiffviewOpen never called')
   local has_error = false
   for _, n in ipairs(notifications) do

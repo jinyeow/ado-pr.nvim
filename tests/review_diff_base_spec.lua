@@ -81,24 +81,71 @@ local calls, post_calls
 local checkout_result, show_result, fetch_result, revparse_result, threads_result
 local override_fetch_result
 
+-- The git argv with any leading `-c <option>` pairs dropped, so the dispatch and the
+-- assertions below see the subcommand token whether the caller is worktree.lua (which
+-- prefixes `-c submodule.recurse=false` on every checkout) or review.lua (which prefixes the
+-- same on every fetch).
+local function git_args(cmd)
+  local args, first = {}, 2
+  while cmd[first] == '-c' do
+    first = first + 2
+  end
+  for j = first, #cmd do
+    table.insert(args, cmd[j])
+  end
+  return args
+end
+
 local real_system = vim.system
 local function stub_system()
   vim.system = function(cmd, opts)
     table.insert(calls, { kind = 'system', cmd = cmd, opts = opts })
     if cmd[1] == 'git' then
-      if cmd[2] == 'fetch' and cmd[4] == 'refs/heads/main' then
+      local args = git_args(cmd)
+      -- Single-worktree topology: every case in this file stays on the plain (in-place)
+      -- checkout route, so the review never relocates. The detached review-worktree route
+      -- has its own spec, tests/review_worktree_spec.lua.
+      if args[1] == 'worktree' then
+        return {
+          wait = function()
+            return { code = 0, stdout = 'worktree ' .. vim.fn.getcwd():gsub('\\', '/') .. '\nbranch refs/heads/main\n', stderr = '' }
+          end,
+        }
+      elseif args[1] == 'rev-parse' and args[2] == '--show-toplevel' then
+        return {
+          wait = function()
+            return { code = 0, stdout = vim.fn.getcwd() .. '\n', stderr = '' }
+          end,
+        }
+      elseif args[1] == 'rev-parse' and (args[2] == '--verify' or args[2] == 'HEAD') then
+        -- `--verify`: the PR branch already exists locally. `HEAD`: where the checkout
+        -- landed, which review.open compares against the fetched PR head -- the same
+        -- `revparse_result` slot, so the two always agree on the happy path.
+        return {
+          wait = function()
+            return revparse_result
+          end,
+        }
+      elseif args[1] == 'checkout' or args[1] == 'diff' then
+        return {
+          wait = function()
+            return checkout_result
+          end,
+        }
+      end
+      if args[1] == 'fetch' and (args[3] == 'refs/heads/main' or args[3] == 'refs/heads/pr-branch') then
         return {
           wait = function()
             return fetch_result
           end,
         }
-      elseif cmd[2] == 'fetch' then -- the override ref fetch
+      elseif args[1] == 'fetch' then -- the override ref fetch
         return {
           wait = function()
             return override_fetch_result
           end,
         }
-      elseif cmd[2] == 'rev-parse' then
+      elseif args[1] == 'rev-parse' then
         -- One mutable slot, reused sequentially: this suite is synchronous and each
         -- do-block sets `revparse_result` to whatever the very next rev-parse call
         -- (PR-open resolve or an override resolve) should return, same pattern
@@ -108,7 +155,7 @@ local function stub_system()
             return revparse_result
           end,
         }
-      elseif cmd[2] == 'cat-file' then -- ensure_commit's local-object check, select_iteration path
+      elseif args[1] == 'cat-file' then -- ensure_commit's local-object check, select_iteration path
         return {
           wait = function()
             return { code = 0, stdout = '', stderr = '' }
@@ -117,13 +164,7 @@ local function stub_system()
       end
       error('unexpected git subcommand: ' .. vim.inspect(cmd))
     end
-    if vim.tbl_contains(cmd, 'checkout') then
-      return {
-        wait = function()
-          return checkout_result
-        end,
-      }
-    elseif vim.tbl_contains(cmd, 'show') then
+    if vim.tbl_contains(cmd, 'show') then
       return {
         wait = function()
           return show_result
@@ -198,6 +239,7 @@ local function reset()
     stdout = vim.json.encode({
       repository = { id = 'repo-guid', project = { name = 'My Project' } },
       targetRefName = 'refs/heads/main',
+      sourceRefName = 'refs/heads/pr-branch',
     }),
     stderr = '',
   }
@@ -238,6 +280,47 @@ local function open_pr(id)
 end
 
 -- ---------------------------------------------------------------------------
+-- Every git fetch review.lua issues opts out of submodule recursion, the same way
+-- worktree.lua's checkout/worktree-add calls do. git's fetch.recurseSubmodules defaults to
+-- on-demand (governed by submodule.recurse when set), so a fetch that moves an
+-- initialized-but-unreachable submodule's pointer fails the whole fetch and blocks the
+-- review before the checkout's own guard ever runs (docs/specs/pr-checkout-robustness.md).
+-- ---------------------------------------------------------------------------
+do
+  reset()
+  open_pr()
+
+  local source_fetch, target_fetch
+  for _, c in ipairs(calls) do
+    if c.kind == 'system' and c.cmd[1] == 'git' and vim.tbl_contains(c.cmd, 'fetch') then
+      if vim.tbl_contains(c.cmd, 'refs/heads/pr-branch') then
+        source_fetch = c
+      elseif vim.tbl_contains(c.cmd, 'refs/heads/main') then
+        target_fetch = c
+      end
+    end
+  end
+
+  ok(source_fetch ~= nil, 'fetch guard: the PR source branch is fetched')
+  if source_fetch then
+    eq(
+      source_fetch.cmd,
+      { 'git', '-c', 'submodule.recurse=false', 'fetch', 'origin', 'refs/heads/pr-branch' },
+      'fetch guard: source-ref fetch argv opts out of submodule recursion'
+    )
+  end
+
+  ok(target_fetch ~= nil, 'fetch guard: the PR target ref is fetched')
+  if target_fetch then
+    eq(
+      target_fetch.cmd,
+      { 'git', '-c', 'submodule.recurse=false', 'fetch', 'origin', 'refs/heads/main' },
+      'fetch guard: target-ref fetch argv opts out of submodule recursion'
+    )
+  end
+end
+
+-- ---------------------------------------------------------------------------
 -- :AdoPrSetDiffBase -- success
 -- ---------------------------------------------------------------------------
 do
@@ -251,14 +334,14 @@ do
 
   local fetch_idx
   for i, c in ipairs(calls) do
-    if c.kind == 'system' and c.cmd[1] == 'git' and c.cmd[2] == 'fetch' then
+    if c.kind == 'system' and c.cmd[1] == 'git' and git_args(c.cmd)[1] == 'fetch' then
       fetch_idx = i
     end
   end
   ok(fetch_idx ~= nil, 'set_diff_base success: git fetch issued')
   if fetch_idx then
     ok(
-      vim.deep_equal(calls[fetch_idx].cmd, { 'git', 'fetch', 'origin', 'release/1.2' }),
+      vim.deep_equal(calls[fetch_idx].cmd, { 'git', '-c', 'submodule.recurse=false', 'fetch', 'origin', 'release/1.2' }),
       'set_diff_base success: fetch argv resolves the given ref',
       vim.inspect(calls[fetch_idx].cmd)
     )
@@ -293,7 +376,7 @@ do
 
   local fetch_attempts = 0
   for _, c in ipairs(calls) do
-    if c.kind == 'system' and c.cmd[1] == 'git' and c.cmd[2] == 'fetch' and c.cmd[4] == 'bad-ref' then
+    if c.kind == 'system' and c.cmd[1] == 'git' and git_args(c.cmd)[1] == 'fetch' and git_args(c.cmd)[3] == 'bad-ref' then
       fetch_attempts = fetch_attempts + 1
     end
   end
@@ -430,7 +513,7 @@ do
   ok(#set_threads_calls == 0, 'set_diff_base, diffview unavailable: threads not reloaded')
   local fetch_issued = false
   for _, c in ipairs(calls) do
-    if c.kind == 'system' and c.cmd[1] == 'git' and c.cmd[2] == 'fetch' then
+    if c.kind == 'system' and c.cmd[1] == 'git' and git_args(c.cmd)[1] == 'fetch' then
       fetch_issued = true
     end
   end
@@ -528,6 +611,28 @@ do
   ok(#set_threads_calls == 0, 'select_iteration, DiffviewOpen throws: threads not reloaded')
   ok(#view_calls == 0, 'select_iteration, DiffviewOpen throws: follower pane not re-attached')
   ok(has_level(vim.log.levels.ERROR), 'select_iteration, DiffviewOpen throws: notifies ERROR', vim.inspect(notifications))
+end
+
+-- M.open opens a diff too, and does it AFTER relocating Neovim into the review worktree, so
+-- it needs the same guard: an operational DiffviewOpen failure must restore the cwd, report,
+-- and leave the previous active-PR state alone rather than half-committing this one. (The
+-- relocation leg itself is covered in tests/review_worktree_spec.lua -- every case in THIS
+-- file stays on the plain in-place route, where target == cwd and no chdir happens.)
+do
+  reset()
+  state.set({ id = 'previous-pr', repositoryId = 'previous-repo', project = 'previous' })
+  local cwd_before = vim.fn.getcwd()
+  cmd_error_on = 'DiffviewOpen'
+
+  local call_ok = pcall(open_pr)
+  cmd_error_on = nil
+
+  ok(call_ok, 'open, DiffviewOpen throws: error is handled, not propagated to the caller')
+  eq(vim.fn.getcwd(), cwd_before, 'open, DiffviewOpen throws: cwd left at the pre-open value')
+  eq(state.get().id, 'previous-pr', 'open, DiffviewOpen throws: active-PR state not captured')
+  ok(#set_threads_calls == 0, 'open, DiffviewOpen throws: threads not loaded')
+  ok(#view_calls == 0, 'open, DiffviewOpen throws: follower pane not attached')
+  ok(has_level(vim.log.levels.ERROR), 'open, DiffviewOpen throws: notifies ERROR', vim.inspect(notifications))
 end
 
 -- ---------------------------------------------------------------------------
