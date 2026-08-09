@@ -175,6 +175,18 @@ do
   ok(#spawned == 0, 'injection: set_vote never spawns the payload', vim.inspect(spawned))
 end
 
+-- checkout is the other direct-vim.system path (no az_json, no scope_args): the PR id is the
+-- only argv element the caller controls, and it reaches cmd.exe verbatim. A rejection must
+-- return (false, err) -- the pre-guard shape passed az_cmdline's nil straight into
+-- vim.system and crashed instead of reporting.
+do
+  az.az_argv = WIN_ARGV
+  stub_system()
+  local done, err = az.checkout('12&calc')
+  ok(done == false and err ~= nil and err:find('&', 1, true) ~= nil, 'injection: checkout with a malicious id is rejected, naming &', tostring(err))
+  ok(#spawned == 0, 'injection: checkout never spawns the payload', vim.inspect(spawned))
+end
+
 -- post_thread is the one write path that touches the filesystem BEFORE the guard runs: it
 -- writes the request body to `vim.fn.tempname()` and only reaches az_cmdline further down, via
 -- az_json_org_scoped. A rejection must therefore still return (nil, err) AND still delete that
