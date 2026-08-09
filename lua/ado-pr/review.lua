@@ -78,13 +78,15 @@ end
 -- of the most common reasons a new iteration exists at all), and both diffview and
 -- signs.lua's self-computed `git diff` need the object locally. No silent fallback to the
 -- full view on failure -- the caller surfaces this as an actionable ERROR naming the
--- iteration and sha (AGENTS.md: no silent fallback). Returns (true|nil, err|nil).
+-- iteration and sha (AGENTS.md: no silent fallback). The fetch carries the same
+-- `-c submodule.recurse=false` guard as every other fetch here (see fetch_target_ref).
+-- Returns (true|nil, err|nil).
 local function ensure_commit(cwd, sha, label)
   local check = vim.system({ 'git', 'cat-file', '-e', sha .. '^{commit}' }, { text = true, cwd = cwd }):wait()
   if check.code == 0 then
     return true
   end
-  local fetch = vim.system({ 'git', 'fetch', 'origin', sha }, { text = true, cwd = cwd }):wait()
+  local fetch = vim.system({ 'git', '-c', 'submodule.recurse=false', 'fetch', 'origin', sha }, { text = true, cwd = cwd }):wait()
   if fetch.code ~= 0 then
     local detail = fetch.stderr ~= '' and fetch.stderr or ('exit ' .. fetch.code)
     return nil, ('commit %s for %s not found locally and could not be fetched: %s'):format(sha:sub(1, 8), label, detail)
@@ -169,11 +171,16 @@ local FETCH_RETRIES = 3
 -- Run `git fetch origin <target_ref>` in cwd, retrying on failure (and
 -- guarding against vim.system itself erroring on a spawn failure). Warns on
 -- every failed attempt but the last; returns the final result either way.
+-- `-c submodule.recurse=false` mirrors the guard worktree.lua puts on every checkout: git's
+-- fetch.recurseSubmodules defaults to on-demand (governed by submodule.recurse when set), so
+-- a fetch that moves an initialized-but-unreachable submodule's pointer fails the WHOLE fetch
+-- and blocks the review here, before the checkout's own guard ever runs
+-- (docs/specs/pr-checkout-robustness.md).
 local function fetch_target_ref(target_ref, cwd)
   local fetch
   for attempt = 1, FETCH_RETRIES do
     local call_ok, result = pcall(function()
-      return vim.system({ 'git', 'fetch', 'origin', target_ref }, { text = true, cwd = cwd }):wait()
+      return vim.system({ 'git', '-c', 'submodule.recurse=false', 'fetch', 'origin', target_ref }, { text = true, cwd = cwd }):wait()
     end)
     fetch = call_ok and result or { code = -1, stdout = '', stderr = tostring(result) }
     if fetch.code == 0 then

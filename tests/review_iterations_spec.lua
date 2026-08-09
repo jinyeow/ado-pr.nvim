@@ -132,9 +132,9 @@ local function stub_system()
   vim.system = function(cmd, opts)
     table.insert(calls, { kind = 'system', cmd = cmd, opts = opts })
     if cmd[1] == 'git' then
-      -- The checkout half of review.open (worktree.lua) prefixes every git call with
-      -- `-c submodule.recurse=false`; review.lua's own calls don't. Strip any leading
-      -- `-c <option>` pairs so both shapes dispatch on the same subcommand token. Single-
+      -- Both halves of review.open prefix their git calls with `-c submodule.recurse=false`
+      -- (worktree.lua's checkout, review.lua's fetches). Strip any leading `-c <option>`
+      -- pairs so every shape dispatches on the same subcommand token. Single-
       -- worktree topology throughout, so every case here stays on the plain (in-place)
       -- checkout route; the detached route has its own spec, tests/review_worktree_spec.lua.
       local args, first = {}, 2
@@ -172,25 +172,25 @@ local function stub_system()
           end,
         }
       end
-      if cmd[2] == 'fetch' and cmd[3] == 'origin' and cmd[4] == (fetch_result and fetch_result.target_ref) then
+      if args[1] == 'fetch' and args[2] == 'origin' and args[3] == (fetch_result and fetch_result.target_ref) then
         return {
           wait = function()
             return fetch_result
           end,
         }
-      elseif cmd[2] == 'rev-parse' then
+      elseif args[1] == 'rev-parse' then
         return {
           wait = function()
             return revparse_result
           end,
         }
-      elseif cmd[2] == 'cat-file' then
+      elseif args[1] == 'cat-file' then
         return {
           wait = function()
             return cat_file_result
           end,
         }
-      elseif cmd[2] == 'fetch' then -- ensure_commit's `git fetch origin <sha>`
+      elseif args[1] == 'fetch' then -- ensure_commit's `git fetch origin <sha>`
         return {
           wait = function()
             return git_fetch_sha_result
