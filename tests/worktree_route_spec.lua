@@ -19,8 +19,8 @@ local function eq(a, b, name)
   ok(vim.deep_equal(a, b), name, vim.inspect(a) .. ' ~= ' .. vim.inspect(b))
 end
 
--- The porcelain parser. Records are blank-line separated; only the `worktree <path>` line
--- and the `bare` marker matter to the routing decision.
+-- The porcelain parser. Records are blank-line separated; the `worktree <path>` line plus
+-- the `bare`, `prunable` and `detached`/`branch` state are what the routing decision needs.
 do
   local single = table.concat({
     'worktree /home/me/repo',
@@ -28,7 +28,7 @@ do
     'branch refs/heads/main',
     '',
   }, '\n')
-  eq(worktree.parse_worktrees(single), { { path = '/home/me/repo', bare = false, prunable = false } }, 'parse: a single linked worktree')
+  eq(worktree.parse_worktrees(single), { { path = '/home/me/repo', bare = false, prunable = false, detached = false } }, 'parse: a single linked worktree')
 
   local many = table.concat({
     'worktree /home/me/repo',
@@ -41,8 +41,8 @@ do
     '',
   }, '\n')
   eq(worktree.parse_worktrees(many), {
-    { path = '/home/me/repo', bare = false, prunable = false },
-    { path = '/home/me/repo-feature', bare = false, prunable = false },
+    { path = '/home/me/repo', bare = false, prunable = false, detached = false },
+    { path = '/home/me/repo-feature', bare = false, prunable = false, detached = true },
   }, 'parse: two worktrees')
 
   -- A worktree whose directory was deleted without `git worktree remove` stays REGISTERED,
@@ -60,8 +60,8 @@ do
     '',
   }, '\n')
   eq(worktree.parse_worktrees(gone), {
-    { path = '/home/me/proj/main', bare = false, prunable = false },
-    { path = '/home/me/proj/prreview', bare = false, prunable = true },
+    { path = '/home/me/proj/main', bare = false, prunable = false, detached = false },
+    { path = '/home/me/proj/prreview', bare = false, prunable = true, detached = true },
   }, 'parse: a deleted-on-disk worktree is flagged prunable')
 
   -- The bare-worktree layout (a `.bare/` dir plus one dir per branch) is a real setup for
@@ -78,8 +78,8 @@ do
     '',
   }, '\n')
   eq(worktree.parse_worktrees(bare), {
-    { path = '/home/me/proj/.bare', bare = true, prunable = false },
-    { path = '/home/me/proj/main', bare = false, prunable = false },
+    { path = '/home/me/proj/.bare', bare = true, prunable = false, detached = false },
+    { path = '/home/me/proj/main', bare = false, prunable = false, detached = false },
   }, 'parse: a bare record is kept, flagged bare')
 
   eq(worktree.parse_worktrees(''), {}, 'parse: empty output -> no entries')
@@ -87,7 +87,7 @@ do
   -- parser must not choke on the colon.
   eq(
     worktree.parse_worktrees('worktree C:/Users/me/repo\nbare\n'),
-    { { path = 'C:/Users/me/repo', bare = true, prunable = false } },
+    { { path = 'C:/Users/me/repo', bare = true, prunable = false, detached = false } },
     'parse: a Windows path with a drive letter'
   )
 end
@@ -101,8 +101,14 @@ do
   ok(worktree.branch_name(nil) == nil, 'branch_name: nil in, nil out')
 end
 
+-- An ordinary worktree: checked out ON a branch, like the user's own. A review worktree is
+-- always DETACHED instead (`worktree add --detach`), and route uses that difference to tell
+-- a reusable review target from someone's real checkout -- so the two need separate helpers.
 local ENTRY = function(path)
-  return { path = path, bare = false, prunable = false }
+  return { path = path, bare = false, prunable = false, detached = false }
+end
+local DETACHED = function(path)
+  return { path = path, bare = false, prunable = false, detached = true }
 end
 
 -- Exactly one worktree: today's behavior, checkout in place. No target path is invented.
@@ -130,7 +136,7 @@ end
 -- recreated (the adapter checks out into it instead of `worktree add`).
 do
   local decision = worktree.route({
-    worktrees = { ENTRY('/home/me/proj/main'), ENTRY('/home/me/proj/prreview') },
+    worktrees = { ENTRY('/home/me/proj/main'), DETACHED('/home/me/proj/prreview') },
     current = '/home/me/proj/main',
     review_worktree = 'prreview',
   })
@@ -174,7 +180,7 @@ do
   -- Separator and trailing-slash noise on either side must not make an existing review
   -- worktree look absent (which would send `git worktree add` at an occupied path).
   local noisy = worktree.route({
-    worktrees = { ENTRY('C:/proj/main'), ENTRY('C:/proj/prreview') },
+    worktrees = { ENTRY('C:/proj/main'), DETACHED('C:/proj/prreview') },
     current = 'C:\\proj\\main\\',
     review_worktree = 'prreview',
   })
@@ -184,7 +190,7 @@ do
   -- first routed checkout leaves the session's cwd there. It must resolve to "reuse this
   -- worktree", not to an error: the alternative would abort every checkout but the first.
   local from_review = worktree.route({
-    worktrees = { ENTRY('/home/me/proj/main'), ENTRY('/home/me/proj/feature'), ENTRY('/home/me/proj/prreview') },
+    worktrees = { ENTRY('/home/me/proj/main'), ENTRY('/home/me/proj/feature'), DETACHED('/home/me/proj/prreview') },
     current = '/home/me/proj/prreview',
     review_worktree = 'prreview',
   })
@@ -195,10 +201,48 @@ do
   )
 end
 
+-- review_worktree pointed at a worktree that is checked out ON A BRANCH -- the shape of the
+-- user's own working worktree. Reusing it would mean `git checkout --detach` against their
+-- real checkout, silently detaching it and repointing it at the PR. Reject instead.
+do
+  local decision, err = worktree.route({
+    worktrees = { ENTRY('/home/me/proj/main'), ENTRY('/home/me/proj/feature') },
+    current = '/home/me/proj/main',
+    review_worktree = '/home/me/proj/main',
+  })
+  ok(decision == nil and err ~= nil, 'route: review_worktree on the attached current worktree is rejected', tostring(err))
+  ok(err and err:find('/home/me/proj/main', 1, true) ~= nil, 'route: the rejection names the offending path', tostring(err))
+
+  -- Not just the CURRENT one: any attached worktree would be detached the same way.
+  local other, oerr = worktree.route({
+    worktrees = { ENTRY('/home/me/proj/main'), ENTRY('/home/me/proj/feature') },
+    current = '/home/me/proj/main',
+    review_worktree = 'feature',
+  })
+  ok(other == nil and oerr ~= nil, "route: review_worktree on someone else's attached worktree is rejected too", tostring(oerr))
+end
+
+-- The legitimate mirror image, and the case the rejection must not swallow: invoked from
+-- INSIDE the review worktree, which is detached because `worktree add --detach` made it. It
+-- has the same target == current shape as the misconfiguration above and must still reuse.
+do
+  local decision, err = worktree.route({
+    worktrees = { ENTRY('/home/me/proj/main'), DETACHED('/home/me/proj/prreview') },
+    current = '/home/me/proj/prreview',
+    review_worktree = 'prreview',
+  })
+  eq(
+    decision,
+    { route = 'detached-review', path = '/home/me/proj/prreview', exists = true },
+    'route: an already-detached target is reused, even when it is the current worktree'
+  )
+  ok(err == nil, 'route: reusing a detached review worktree is not an error', tostring(err))
+end
+
 -- A registered-but-deleted review worktree must read as ABSENT, so the adapter recreates it
 -- via `worktree add` rather than trying to run git inside a directory that isn't there.
 do
-  local prunable = ENTRY('/home/me/proj/prreview')
+  local prunable = DETACHED('/home/me/proj/prreview')
   prunable.prunable = true
   local decision = worktree.route({
     worktrees = { ENTRY('/home/me/proj/main'), prunable },

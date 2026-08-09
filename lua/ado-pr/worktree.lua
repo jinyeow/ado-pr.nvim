@@ -41,9 +41,15 @@ local function is_absolute(path)
   return path:match('^/') ~= nil or path:match('^%a:[/\\]') ~= nil
 end
 
--- Pure. `git worktree list --porcelain` -> { { path, bare, prunable }, ... } in listing
--- order. Records are blank-line separated; the HEAD/branch lines carry nothing the routing
--- decision needs and are skipped.
+-- Pure. `git worktree list --porcelain` -> { { path, bare, prunable, detached }, ... } in
+-- listing order. Records are blank-line separated; the HEAD line carries nothing the routing
+-- decision needs and is skipped.
+--
+-- `detached` separates a usable review target from someone's real checkout: a review
+-- worktree is always detached, because that is how `worktree add --detach` creates it, while
+-- a worktree a user actually works in sits on a `branch <ref>`. Without that distinction a
+-- `review_worktree` pointed at an attached worktree reads as a reusable target and gets
+-- silently detached out from under its owner.
 --
 -- `prunable <reason>` is git's marker for a worktree that is still REGISTERED but whose
 -- directory is gone -- what a review worktree deleted by hand rather than by
@@ -57,10 +63,12 @@ function M.parse_worktrees(stdout)
     line = vim.trim(line)
     local path = line:match('^worktree (.+)$')
     if path then
-      table.insert(entries, { path = path, bare = false, prunable = false })
+      table.insert(entries, { path = path, bare = false, prunable = false, detached = false })
     elseif #entries > 0 then
       if line == 'bare' then
         entries[#entries].bare = true
+      elseif line == 'detached' then
+        entries[#entries].detached = true
       elseif line:match('^prunable') then
         entries[#entries].prunable = true
       end
@@ -109,17 +117,26 @@ function M.route(opts)
     end
     target = parent .. '/' .. configured
   end
-  -- `target == current` needs no special case, and must NOT be an error: after the first
-  -- routed checkout the session's cwd IS the review worktree, so every subsequent :AdoPr
-  -- computes a target equal to where it already is. That is reuse -- the `exists` loop below
-  -- finds it in the listing and the adapter checks out into it -- and it is indistinguishable
-  -- by path from a user who pointed `review_worktree` at their own worktree, so the reuse
-  -- reading wins.
-  -- A prunable entry is deliberately NOT "exists": its directory is gone, so the only way to
-  -- get a usable worktree there is to recreate it, exactly as for a path git never knew.
+  -- `target == current` is NOT in itself an error: after the first routed checkout the
+  -- session's cwd IS the review worktree, so every subsequent :AdoPr computes a target equal
+  -- to where it already is, and that is reuse. What separates that from a user who pointed
+  -- `review_worktree` at their own worktree is not the path -- it is the HEAD state. The
+  -- review worktree is detached (`worktree add --detach` made it); a worktree someone works
+  -- in is on a branch, and the adapter's `git checkout --detach` would silently detach it and
+  -- repoint it at the PR. So reuse requires a DETACHED match, and an attached one is refused.
+  --
+  -- A prunable entry is neither: its directory is gone, so it can neither be clobbered nor
+  -- reused, and the only way to get a usable worktree there is to recreate it -- exactly as
+  -- for a path git never knew.
   local exists = false
   for _, entry in ipairs(worktrees) do
     if normalize(entry.path) == target and not entry.prunable then
+      if not entry.detached then
+        return nil,
+          ('review_worktree resolves to "%s", which is checked out on a branch -- reviewing there would detach it. Point review_worktree at a separate directory.'):format(
+            target
+          )
+      end
       exists = true
     end
   end
