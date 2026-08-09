@@ -157,13 +157,19 @@ do
   })
   eq(noisy, { route = 'detached-review', path = 'C:/proj/prreview', exists = true }, 'route: backslashes and a trailing slash still match an existing worktree')
 
-  -- A configured path pointing at the INVOKING worktree is a configuration error: checking
-  -- the PR out detached there is exactly the non-detached-conflict case the routing exists
-  -- to avoid, and it would silently move the user's own checkout.
-  local self_target = worktree.route({ worktrees = topology, current = '/home/me/proj/main', review_worktree = '/home/me/proj/main' })
-  ok(self_target == nil, 'route: a review worktree equal to the invoking worktree is rejected', vim.inspect(self_target))
-  local _, err = worktree.route({ worktrees = topology, current = '/home/me/proj/main', review_worktree = '/home/me/proj/main' })
-  ok(err ~= nil and err:find('review worktree', 1, true) ~= nil, 'route: the rejection says which setting is wrong', tostring(err))
+  -- Already IN the review worktree -- what every :AdoPr after the first one sees, since the
+  -- first routed checkout leaves the session's cwd there. It must resolve to "reuse this
+  -- worktree", not to an error: the alternative would abort every checkout but the first.
+  local from_review = worktree.route({
+    worktrees = { ENTRY('/home/me/proj/main'), ENTRY('/home/me/proj/feature'), ENTRY('/home/me/proj/prreview') },
+    current = '/home/me/proj/prreview',
+    review_worktree = 'prreview',
+  })
+  eq(
+    from_review,
+    { route = 'detached-review', path = '/home/me/proj/prreview', exists = true },
+    'route: invoked FROM the review worktree, it reuses itself rather than erroring'
+  )
 end
 
 -- An empty/unreadable topology is not silently treated as "plain": the adapter could not

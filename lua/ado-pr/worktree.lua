@@ -98,12 +98,12 @@ function M.route(opts)
     end
     target = parent .. '/' .. configured
   end
-  if target == current then
-    -- Checking the PR out detached in the invoking worktree would move the user's own
-    -- checkout out from under them -- and is exactly the conflict the routing exists to avoid.
-    return nil, ('the configured review worktree "%s" is the current worktree -- point it at a separate directory'):format(opts.review_worktree)
-  end
-
+  -- `target == current` needs no special case, and must NOT be an error: after the first
+  -- routed checkout the session's cwd IS the review worktree, so every subsequent :AdoPr
+  -- computes a target equal to where it already is. That is reuse -- the `exists` loop below
+  -- finds it in the listing and the adapter checks out into it -- and it is indistinguishable
+  -- by path from a user who pointed `review_worktree` at their own worktree, so the reuse
+  -- reading wins.
   local exists = false
   for _, entry in ipairs(worktrees) do
     if normalize(entry.path) == target then

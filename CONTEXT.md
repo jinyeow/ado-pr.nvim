@@ -28,6 +28,16 @@ Browsing an iteration diffs it against the previous iteration's source commit �
 the Full PR view only.
 _Avoid_: push, revision
 
+**Review worktree**:
+The dedicated **detached** git worktree a PR checkout is routed into when the repo
+already has other worktrees (`prreview` by default, configurable via `setup()`).
+Detached is the load-bearing part: git only blocks a *second non-detached* checkout
+of a branch, so a PR whose branch is already checked out elsewhere still opens
+([#16](https://github.com/jinyeow/ado-pr.nvim/issues/16)). Created on first use and
+reused for every later PR; a plain single-worktree clone has none and checks out in
+place instead.
+_Avoid_: review clone, scratch worktree
+
 **Anchor**:
 The mapping from where the user is in the diff — a cursor position, or a
 visual-mode selection spanning lines and characters — to an ADO thread's

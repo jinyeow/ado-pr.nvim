@@ -41,6 +41,10 @@ local HEAD_SHA = 'deadbeef'
 local calls, notifications
 local worktree_list_result, worktree_add_result, detach_result, diff_raw_result, chdirs
 local review_worktree_exists
+-- Where the command is run from, per case: the invoking worktree normally, but the review
+-- worktree itself for the second-checkout-in-a-session case (the first routed checkout
+-- leaves Neovim's cwd there).
+local invoking_cwd
 
 local function waits(result)
   return {
@@ -74,7 +78,7 @@ local function stub_all()
       elseif args[1] == 'worktree' and args[2] == 'add' then
         return waits(worktree_add_result)
       elseif args[1] == 'rev-parse' and args[2] == '--show-toplevel' then
-        return waits({ code = 0, stdout = INVOKING .. '\n', stderr = '' })
+        return waits({ code = 0, stdout = invoking_cwd .. '\n', stderr = '' })
       elseif args[1] == 'rev-parse' then -- FETCH_HEAD, both fetch resolutions
         return waits({ code = 0, stdout = HEAD_SHA .. '\n', stderr = '' })
       elseif args[1] == 'fetch' then
@@ -108,7 +112,7 @@ local function stub_all()
     table.insert(notifications, { msg = msg, level = level })
   end
   vim.fn.getcwd = function()
-    return INVOKING
+    return invoking_cwd
   end
   vim.fn.chdir = function(path)
     table.insert(chdirs, path)
@@ -124,6 +128,7 @@ local function reset(opts)
     review_worktree = opts.review_worktree or 'prreview',
   })
   review_worktree_exists = opts.review_worktree_exists or false
+  invoking_cwd = opts.cwd or INVOKING
   stub_all()
   local entries = { 'worktree ' .. INVOKING, 'branch refs/heads/main', '', 'worktree ' .. OTHER, 'detached', '' }
   if review_worktree_exists then
@@ -205,6 +210,26 @@ do
     ok(argv_has(detach.cmd, 'submodule.recurse=false'), 'present: submodule recursion stays off', vim.inspect(detach.cmd))
   end
   ok(vim.deep_equal(chdirs, { '/fake/proj/prreview' }), 'present: still relocates to the review worktree', vim.inspect(chdirs))
+end
+
+-- The SECOND :AdoPr of a session, which is where the reuse criterion actually bites: the
+-- first routed checkout left Neovim's cwd in the review worktree, so this one is invoked
+-- from inside it. It must reuse that worktree in place -- not create a second one, and not
+-- read "target == current worktree" as a misconfiguration and abort.
+do
+  reset({ cwd = '/fake/proj/prreview', review_worktree_exists = true })
+  review.open(50)
+
+  ok(git_call('worktree', 'add') == nil, 'second checkout: no second review worktree is created')
+  local _, detach = git_call('checkout', '--detach')
+  ok(detach ~= nil, 'second checkout: the new PR head is checked out detached')
+  if detach then
+    ok(detach.opts and detach.opts.cwd == '/fake/proj/prreview', 'second checkout: in the review worktree it is already in', vim.inspect(detach.opts))
+  end
+  ok(#chdirs == 0, 'second checkout: already there, so no relocation', vim.inspect(chdirs))
+  local error_msg = level_msg(vim.log.levels.ERROR)
+  ok(error_msg == nil, 'second checkout: no error', tostring(error_msg))
+  ok(state.get() and state.get().id == 50, 'second checkout: the review opens', vim.inspect(state.get()))
 end
 
 -- The name/location is configurable via setup(): a bare name lands next to the invoking
