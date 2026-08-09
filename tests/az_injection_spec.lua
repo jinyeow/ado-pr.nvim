@@ -84,7 +84,10 @@ for _, ch in ipairs({ '&', '|', '^', '>', '<', '%' }) do
   az.az_argv = WIN_ARGV
   stub_system()
   local decoded, err = az.list_threads({ id = 1, repositoryId = 'repo-guid', project = 'Proj' .. ch .. 'x' })
-  ok(decoded == nil and err ~= nil, 'injection: project containing ' .. ch .. ' is rejected', tostring(err))
+  -- `find(..., 1, true)` is a plain-text search, so `%` needs no pattern escaping here: the
+  -- message must NAME the offending character, not just fail, or a guard that rejected for
+  -- some unrelated reason would still pass.
+  ok(decoded == nil and err ~= nil and err:find(ch, 1, true) ~= nil, 'injection: project containing ' .. ch .. ' is rejected by name', tostring(err))
   ok(#spawned == 0, 'injection: project containing ' .. ch .. ' never spawns', vim.inspect(spawned))
 end
 
@@ -140,6 +143,38 @@ do
   ok(#spawned == 0, 'injection: set_vote never spawns the payload', vim.inspect(spawned))
 end
 
+-- post_thread is the one write path that touches the filesystem BEFORE the guard runs: it
+-- writes the request body to `vim.fn.tempname()` and only reaches az_cmdline further down, via
+-- az_json_org_scoped. A rejection must therefore still return (nil, err) AND still delete that
+-- tempfile -- otherwise every blocked post leaks a file containing the comment body.
+-- tempname is stubbed to a known path so the cleanup is observable at all.
+do
+  az.az_argv = WIN_ARGV
+  config.setup({ organization = 'https://dev.azure.com/Org', api_version = '7.1' })
+  stub_system()
+  local real_tempname = vim.fn.tempname
+  local tmp = real_tempname()
+  vim.fn.tempname = function()
+    return tmp
+  end
+  -- Without this the tempfile check below would pass vacuously if the stub never took effect:
+  -- post_thread would write somewhere else and `tmp` would simply never have existed.
+  ok(vim.fn.tempname() == tmp, 'post_thread: the tempname stub is live', tmp)
+  local ctx = { id = 77, repositoryId = 'repo-guid', project = 'Foo&calc' }
+  local anchor = { filePath = '/src/foo.lua', line_start = 12, line_end = 12, side = 'right', col_start = 3, col_end = 9 }
+  local thread_id, err = az.post_thread(ctx, anchor, 'looks good')
+  vim.fn.tempname = real_tempname
+  -- Naming `&` proves the GUARD rejected, not the earlier io.open failure path -- which would
+  -- also leave no tempfile behind and make the cleanup assertion pass for the wrong reason.
+  ok(thread_id == nil and err ~= nil and err:find('&', 1, true) ~= nil, 'injection: post_thread with a malicious project is rejected', tostring(err))
+  ok(#spawned == 0, 'injection: post_thread never spawns the payload', vim.inspect(spawned))
+  local leftover = io.open(tmp, 'r')
+  if leftover then
+    leftover:close()
+  end
+  ok(leftover == nil, 'injection: post_thread removes its tempfile on the rejection path', tmp)
+end
+
 -- Regression guard for the bug az.lua:14-21 already fixed: project names with spaces are
 -- routine in ADO ('TSC Cloud Platform Engineering') and MUST still spawn. A guard that
 -- over-rejects would silently re-break the case that forced the cmd.exe wrapper in.
@@ -155,6 +190,24 @@ do
     'benign: the project reaches argv unmodified -- rejected, never silently stripped',
     vim.inspect(spawned[1])
   )
+end
+
+-- The documented trade-off of listing `%`: config.resolve_field hands back an EXPLICIT setup()
+-- organization verbatim -- only remote.parse_url's auto-detection path uri_decodes -- so a user
+-- who pastes a URL-encoded org out of the browser address bar into setup() keeps a literal `%`
+-- and is rejected on Windows despite doing nothing malicious. Pinned deliberately: `%` really
+-- does expand environment variables in a cmd.exe re-parse, and the policy this whole file
+-- encodes is reject-and-say-why, never silently strip or decode. If that ever changes, this is
+-- the assertion that must be changed with it.
+do
+  az.az_argv = WIN_ARGV
+  config.setup({ organization = 'https://dev.azure.com/Contoso%20Ltd', api_version = '7.1' })
+  stub_system()
+  local decoded, err = az.list_threads({ id = 1, repositoryId = 'repo-guid', project = 'Proj' })
+  ok(decoded == nil and err ~= nil and err:find('%', 1, true) ~= nil, 'benign: a URL-encoded explicit organization is rejected, naming %', tostring(err))
+  ok(#spawned == 0, 'benign: a URL-encoded explicit organization never spawns', vim.inspect(spawned))
+  -- Restore the resolvable org the blocks below rely on.
+  config.setup({ organization = 'https://dev.azure.com/Org', api_version = '7.1' })
 end
 
 -- Non-Windows: `az.az_argv` is `{ 'az' }`, exec'd with an argv array and no shell, so there is
