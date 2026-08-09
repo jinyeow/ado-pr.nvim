@@ -69,7 +69,7 @@ local verify_result, is_ancestor_result, merge_result
 
 -- The git argv with any leading `-c <option>` pairs dropped, so the dispatch below sees the
 -- subcommand whether the caller is worktree.lua (which always prefixes
--- `-c submodule.recurse=false`) or review.lua's own plain `git fetch`/`rev-parse`/`diff`.
+-- `-c submodule.recurse=false`) or review.lua's own `git fetch`/`rev-parse`/`diff`.
 local function git_args(cmd)
   local args, i = {}, 2
   while cmd[i] == '-c' do
@@ -354,6 +354,26 @@ do
   ok(git_call('merge') == nil, 'at head: nothing is merged')
   ok(git_call('merge-base') == nil, 'at head: no ff-ability check is needed')
   ok(#cmd_calls() == 1, 'at head: the review opens', #cmd_calls())
+end
+
+-- (a') No local branch yet (`rev-parse --verify --quiet` exits 1): created at the PR head.
+-- Nothing to compare, so no ff-ability question arises.
+do
+  reset({ verify_result = { code = 1, stdout = '', stderr = '' } })
+  review.open(73)
+
+  local checkout_idx = git_call('checkout')
+  ok(checkout_idx ~= nil, 'no local branch: a branch is created')
+  if checkout_idx then
+    ok(
+      vim.deep_equal(calls[checkout_idx].cmd, { 'git', '-c', 'submodule.recurse=false', 'checkout', '-b', 'pr-branch', 'deadbeef' }),
+      'no local branch: created at the fetched PR head',
+      vim.inspect(calls[checkout_idx].cmd)
+    )
+  end
+  ok(git_call('merge-base') == nil, 'no local branch: no ff-ability check')
+  ok(git_call('merge') == nil, 'no local branch: nothing is merged')
+  ok(#cmd_calls() == 1, 'no local branch: the review opens', #cmd_calls())
 end
 
 -- (b) Stale but fast-forwardable: the branch is brought up to the PR head and the review

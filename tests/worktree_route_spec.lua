@@ -2,7 +2,9 @@
 -- `git worktree list --porcelain` parser, the refs/heads/<name> -> <name> conversion, and
 -- the routing decision (worktree topology + config -> route + target path). The git
 -- adapter around them (`git worktree add --detach`, checkout) is smoke-tested in
--- tests/review_worktree_spec.lua, mirroring the anchor.resolve / anchor.current split.
+-- tests/review_worktree_spec.lua, mirroring the anchor.resolve / anchor.current split --
+-- with one deliberate exception at the end of this file, the prunable-entry recreation,
+-- which is meaningless apart from the parser change it completes (see the note there).
 -- Run headless: `nvim --headless -l tests/worktree_route_spec.lua`.
 package.path = './lua/?.lua;./lua/?/init.lua;' .. package.path
 
