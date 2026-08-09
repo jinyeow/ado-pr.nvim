@@ -1,0 +1,210 @@
+-- Route a PR checkout through the repo's worktree topology
+-- (docs/specs/pr-checkout-robustness.md).
+--
+-- A plain clone (one `git worktree list` entry) checks the PR's branch out in place, exactly
+-- as before. A repo that already has other worktrees routes through a dedicated DETACHED
+-- review worktree instead: `git worktree add --detach` succeeds even when the branch is
+-- already checked out non-detached elsewhere, because git's exclusivity lock only blocks a
+-- second NON-detached checkout. Routing through a detached worktree removes that conflict
+-- structurally rather than working around it.
+--
+-- Split like anchor.lua: `parse_worktrees`/`branch_name`/`route` are pure and unit-tested
+-- (tests/worktree_route_spec.lua); `M.checkout` is a thin git adapter, smoke-tested only.
+--
+-- No cmd.exe metacharacter guard here, unlike az.lua: that guard exists because `az.cmd` is a
+-- BATCH file, spawned as `cmd.exe /d /c az.cmd ...`, so cmd re-parses the command line libuv
+-- built. `git` is a real .exe spawned directly by libuv with its own argv quoting -- there is
+-- no second parser to defend against.
+local M = {}
+
+-- Every git invocation below carries `-c submodule.recurse=false`: a checkout that
+-- auto-initializes submodules fails outright when one is unreachable in this environment
+-- ("Could not access submodule ..."), and a submodule's working-tree content is not what a
+-- PR review needs. Reviewing a submodule's own commit range is a separate feature.
+local GIT = { 'git', '-c', 'submodule.recurse=false' }
+
+-- Build a git argv: GIT plus `args`, so the submodule opt-out can never be forgotten at a
+-- call site.
+local function git_argv(args)
+  return vim.list_extend(vim.deepcopy(GIT), args)
+end
+
+-- Pure. Compare/join paths on one spelling: forward slashes, no trailing separator. Git
+-- reports forward slashes even on Windows, but a setup() value may use backslashes.
+-- Deliberately case-SENSITIVE: on Linux `prreview` and `PRReview` are genuinely different
+-- directories, and treating them as one would send `git worktree add` at an occupied path.
+local function normalize(path)
+  return (path:gsub('\\', '/'):gsub('(.)/+$', '%1'))
+end
+
+local function is_absolute(path)
+  return path:match('^/') ~= nil or path:match('^%a:[/\\]') ~= nil
+end
+
+-- Pure. `git worktree list --porcelain` -> { { path, bare }, ... } in listing order. Records
+-- are blank-line separated; only the `worktree <path>` line and the `bare` marker matter to
+-- the routing decision, so the HEAD/branch/detached lines are skipped.
+function M.parse_worktrees(stdout)
+  local entries = {}
+  for _, line in ipairs(vim.split(stdout or '', '\n', { plain = true })) do
+    line = vim.trim(line)
+    local path = line:match('^worktree (.+)$')
+    if path then
+      table.insert(entries, { path = path, bare = false })
+    elseif line == 'bare' and #entries > 0 then
+      entries[#entries].bare = true
+    end
+  end
+  return entries
+end
+
+-- Pure. `refs/heads/feature/x` -> `feature/x`. Only refs/heads/ is stripped: a ref under
+-- refs/remotes/ or a bare name is already usable as given, and rewriting it would be a guess.
+function M.branch_name(ref)
+  if not ref then
+    return nil
+  end
+  return (ref:gsub('^refs/heads/', ''))
+end
+
+-- Pure. The routing decision. opts:
+--   worktrees        `M.parse_worktrees` output for this repo
+--   current          the invoking worktree's toplevel path
+--   review_worktree  the configured review worktree: a bare name (resolved as a SIBLING of
+--                    the invoking worktree, matching the one-dir-per-worktree layout) or an
+--                    absolute path (used as-is)
+-- Returns ({ route = 'plain'|'detached-review', path, exists }|nil, err|nil). `path` is where
+-- the PR must end up; `exists` says whether that worktree is already registered, i.e. whether
+-- the adapter creates it or reuses it. On the plain route `path` is the invoking worktree
+-- itself and `exists` is trivially true.
+function M.route(opts)
+  local worktrees = opts.worktrees or {}
+  if #worktrees == 0 then
+    return nil, 'git reported no worktrees for this repo'
+  end
+  local current = normalize(opts.current)
+  if #worktrees == 1 then
+    return { route = 'plain', path = current, exists = true }, nil
+  end
+
+  local configured = normalize(opts.review_worktree)
+  local target
+  if is_absolute(configured) then
+    target = configured
+  else
+    local parent = current:match('^(.*)/[^/]+$')
+    if not parent then
+      return nil, ('cannot place the review worktree "%s" next to "%s": no parent directory'):format(opts.review_worktree, opts.current)
+    end
+    target = parent .. '/' .. configured
+  end
+  if target == current then
+    -- Checking the PR out detached in the invoking worktree would move the user's own
+    -- checkout out from under them -- and is exactly the conflict the routing exists to avoid.
+    return nil, ('the configured review worktree "%s" is the current worktree -- point it at a separate directory'):format(opts.review_worktree)
+  end
+
+  local exists = false
+  for _, entry in ipairs(worktrees) do
+    if normalize(entry.path) == target then
+      exists = true
+    end
+  end
+  return { route = 'detached-review', path = target, exists = exists }, nil
+end
+
+-- Run a git command, returning (true|nil, err|nil) with `step` naming what failed -- the
+-- fail-loud convention: every routing/checkout failure reaches the user as an ERROR saying
+-- which step broke, never a silent no-op.
+local function run(step, args, cwd)
+  local res = vim.system(git_argv(args), { text = true, cwd = cwd }):wait()
+  if res.code ~= 0 then
+    local detail = (res.stderr and res.stderr ~= '') and vim.trim(res.stderr) or ('exit ' .. res.code)
+    return nil, ('%s failed: %s'):format(step, detail)
+  end
+  return true, res
+end
+
+-- Adapter. Put `head` (the already-fetched PR source commit) into a worktree and return the
+-- path it landed in, per M.route's decision. `source_ref` is the PR's `sourceRefName`.
+--
+-- `head` is a resolved SHA rather than a ref on purpose: FETCH_HEAD is per-worktree state, so
+-- a `git fetch` in the invoking worktree is invisible to `rev-parse FETCH_HEAD` in the review
+-- worktree. Objects are shared across worktrees, so a SHA resolved in the invoking worktree
+-- always resolves in the target one. Returns (path|nil, err|nil).
+function M.checkout(source_ref, head, cwd)
+  local listed, lres = run('git worktree list', { 'worktree', 'list', '--porcelain' }, cwd)
+  if not listed then
+    return nil, lres
+  end
+  local toplevel, tres = run('git rev-parse --show-toplevel', { 'rev-parse', '--show-toplevel' }, cwd)
+  if not toplevel then
+    return nil, tres
+  end
+
+  local config = require('ado-pr.config')
+  local decision, derr = M.route({
+    worktrees = M.parse_worktrees(lres.stdout),
+    current = vim.trim(tres.stdout or ''),
+    review_worktree = config.get().review_worktree,
+  })
+  if not decision then
+    return nil, derr
+  end
+
+  if decision.route == 'plain' then
+    local ok, err = M.checkout_branch(source_ref, head, cwd)
+    if not ok then
+      return nil, err
+    end
+    -- The INVOKING cwd verbatim, not `decision.path` (the normalized toplevel): the plain
+    -- route must behave exactly as before, and the caller compares this against its own
+    -- `vim.fn.getcwd()` to decide whether the review has to relocate. Returning a
+    -- differently-spelled path for the very same directory would relocate it for nothing.
+    return cwd, nil
+  end
+
+  if decision.exists then
+    local ok, err = run('git checkout --detach in ' .. decision.path, { 'checkout', '--detach', head }, decision.path)
+    if not ok then
+      return nil, err
+    end
+  else
+    local ok, err = run('git worktree add --detach ' .. decision.path, { 'worktree', 'add', '--detach', decision.path, head }, cwd)
+    if not ok then
+      return nil, err
+    end
+  end
+  return decision.path, nil
+end
+
+-- The plain route's in-place branch checkout, matching what `az repos pr checkout` did:
+-- switch to the PR's branch, creating it at the fetched head when it isn't local yet.
+--
+-- An existing local branch is never force-moved (`checkout -B`) -- that would silently
+-- discard local commits on it. Instead the resulting HEAD is compared against the fetched PR
+-- head and a mismatch is reported, so a stale local branch fails loud rather than opening a
+-- review of the wrong commits. Returns (true|nil, err|nil).
+function M.checkout_branch(source_ref, head, cwd)
+  local branch = M.branch_name(source_ref)
+  if not branch or branch == '' then
+    return nil, 'PR payload missing sourceRefName'
+  end
+  local exists = vim.system(git_argv({ 'rev-parse', '--verify', '--quiet', 'refs/heads/' .. branch }), { text = true, cwd = cwd }):wait()
+  local args = exists.code == 0 and { 'checkout', branch } or { 'checkout', '-b', branch, head }
+  local ok, err = run('git checkout ' .. branch, args, cwd)
+  if not ok then
+    return nil, err
+  end
+  local resolved, rres = run('git rev-parse HEAD', { 'rev-parse', 'HEAD' }, cwd)
+  if not resolved then
+    return nil, rres
+  end
+  local at = vim.trim(rres.stdout or '')
+  if at ~= head then
+    return nil, ('local branch %s is at %s but the PR head is %s -- update or delete it before reviewing'):format(branch, at:sub(1, 8), head:sub(1, 8))
+  end
+  return true, nil
+end
+
+return M

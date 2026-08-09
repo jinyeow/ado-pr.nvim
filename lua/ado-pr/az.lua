@@ -1,8 +1,10 @@
 -- Azure DevOps glue for ado-pr.nvim.
 --
--- Reads + checkout go through the `az` CLI (azure-devops extension); inline
--- comments go through `az devops invoke` (no first-class `az repos pr comment`
--- verb exists). Auth reuses the user's `az login` — this module stores no PAT.
+-- Reads go through the `az` CLI (azure-devops extension); inline comments go through
+-- `az devops invoke` (no first-class `az repos pr comment` verb exists). Auth reuses the
+-- user's `az login` — this module stores no PAT. The PR checkout deliberately does NOT live
+-- here: it is an explicit git fetch + checkout the plugin controls, in worktree.lua
+-- (docs/specs/pr-checkout-robustness.md).
 --
 -- REST reference for the write path (api-version 7.1):
 --   threads:  POST git/repositories/{repo}/pullRequests/{id}/threads
@@ -193,20 +195,6 @@ function M.show_pr(id)
   end
   vim.list_extend(args, scope)
   return az_json(args)
-end
-
--- Checkout a PR's source branch into the CURRENT worktree (needs a clean tree).
--- Intended to run from the user's dedicated detached `review` worktree.
-function M.checkout(id)
-  local cmd, cerr = az_cmdline({ 'repos', 'pr', 'checkout', '--id', tostring(id) })
-  if not cmd then
-    return false, cerr
-  end
-  local res = vim.system(cmd, { text = true }):wait()
-  if res.code ~= 0 then
-    return false, (res.stderr ~= '' and res.stderr or ('az exited ' .. res.code))
-  end
-  return true, nil
 end
 
 -- Set the caller's vote.

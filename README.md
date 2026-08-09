@@ -43,6 +43,9 @@ require('ado-pr').setup({
   -- organization = 'https://dev.azure.com/YourOrg',
   -- project = 'Your Project',
   -- repository = 'Your.Repo',
+  -- Detached worktree PR checkouts are routed through when the repo already has other
+  -- worktrees; a bare name sits next to the invoking worktree, an absolute path is used as-is.
+  -- review_worktree = 'prreview',
   keymaps = {
     toggle_thread_pane = '<F8>', -- buffer-local to the diff, single-key by default
     next_thread = ']t',
@@ -58,7 +61,7 @@ require('ado-pr').setup({
 | Command | Does |
 | --- | --- |
 | `:AdoPr` | Pick an active PR (fzf-lua) → checkout + diff |
-| `:AdoPrReview <id>` | Checkout PR `<id>` into the current worktree and open its diff |
+| `:AdoPrReview <id>` | Checkout PR `<id>` (in place, or into the review worktree — see below) and open its diff |
 | `:AdoPrVote <id> <vote>` | `approve` / `approve-with-suggestions` / `wait-for-author` / `reject` / `reset` |
 | `:AdoPrComment` | Comment on the diff line under the cursor, or the line span of a visual selection (right/left side from the focused pane) |
 | `:AdoPrIterations` | Browse the PR's iterations (one push at a time), or return to the full-PR view |
@@ -69,8 +72,21 @@ require('ado-pr').setup({
 | `:AdoPrShowDiffBase` | Show the currently effective diff base, and whether it's an override or the ADO-resolved default |
 | `:AdoPrResetDiffBase` | Clear the diff-base override, returning to the ADO-resolved target |
 
-Run these from a **dedicated detached `review` worktree** — `az repos pr checkout` needs a clean tree
-and fails if the PR's branch already has a worktree. See the review-worktree workflow.
+### Where the PR gets checked out
+
+The checkout is an explicit `git fetch` of the PR's source branch plus a checkout this plugin
+controls, routed on the repo's worktree topology (`git worktree list`):
+
+- **Plain clone (one worktree)** — the branch is checked out in place, in the worktree you ran the
+  command from. Needs a clean tree, as before.
+- **Repo that already has other worktrees** — the PR is checked out into a dedicated **detached**
+  review worktree (`prreview` by default, next to your other worktrees), created on first use and
+  reused afterwards, and Neovim's cwd moves there. A detached checkout is what makes this work at
+  all: git only blocks a *second non-detached* checkout of a branch, so a PR whose branch you
+  already have checked out elsewhere still opens.
+
+Submodules are never auto-initialized (an unreachable one can't block a review); if the PR moves a
+submodule pointer, that's reported as a one-line INFO notice instead.
 
 ## Architecture
 
@@ -79,7 +95,9 @@ lua/ado-pr/
   init.lua     setup() + lazy accessors
   config.lua   user config (org/project/repo, explicit or auto-detected)
   remote.lua   git remote URL -> org/project/repo (pure parse + detection order; adapter reads `git remote -v`)
-  az.lua       az CLI + `az devops invoke` glue (reads, checkout, vote, post thread)
+  az.lua       az CLI + `az devops invoke` glue (reads, vote, post thread)
+  worktree.lua PR checkout routing: worktree topology -> in-place or detached review worktree (pure decision + git adapter)
+  submodule.lua submodule pointer changes in the PR diff -> one-line notice (pure)
   anchor.lua   diffview cursor → (filePath, line, side) ADO thread anchor (pure + adapter)
   threads.lua  filter + read-resolve ADO PR comment threads (pure: no Neovim API, no network)
   resolved_threads.lua  per-PR resolved-thread collection (path, range) shared by signs.lua + view.lua
@@ -88,7 +106,7 @@ lua/ado-pr/
   view.lua     thread follower pane: split below the diff, tracks the cursor, ]t/[t (adapter over resolved_threads.lua)
   diffview_state.lua  active diffview view: entry, layout kind, per-side win/buf, inline hunks
   state.lua    active-PR context (id/repoId/project/base) for the review session
-  review.lua   checkout → fetch PR target ref → DiffviewOpen target...HEAD; post/sign comment threads
+  review.lua   fetch + route checkout → fetch PR target ref → DiffviewOpen target...HEAD; post/sign comment threads
   picker.lua   fzf-lua active-PR picker
 plugin/ado-pr.lua  user commands
 tests/         headless assert specs (`nvim --headless -l tests/<name>_spec.lua`)

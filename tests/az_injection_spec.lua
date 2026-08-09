@@ -175,17 +175,10 @@ do
   ok(#spawned == 0, 'injection: set_vote never spawns the payload', vim.inspect(spawned))
 end
 
--- checkout is the other direct-vim.system path (no az_json, no scope_args): the PR id is the
--- only argv element the caller controls, and it reaches cmd.exe verbatim. A rejection must
--- return (false, err) -- the pre-guard shape passed az_cmdline's nil straight into
--- vim.system and crashed instead of reporting.
-do
-  az.az_argv = WIN_ARGV
-  stub_system()
-  local done, err = az.checkout('12&calc')
-  ok(done == false and err ~= nil and err:find('&', 1, true) ~= nil, 'injection: checkout with a malicious id is rejected, naming &', tostring(err))
-  ok(#spawned == 0, 'injection: checkout never spawns the payload', vim.inspect(spawned))
-end
+-- (`az repos pr checkout` used to be the other direct-vim.system path and was pinned here
+-- too; the PR checkout moved off `az` entirely to an explicit git fetch + checkout in
+-- worktree.lua, which libuv spawns as a real .exe with no cmd.exe re-parse to defend
+-- against. `set_vote` above is now the only direct-vim.system az path.)
 
 -- post_thread is the one write path that touches the filesystem BEFORE the guard runs: it
 -- writes the request body to `vim.fn.tempname()` and only reaches az_cmdline further down, via
