@@ -77,6 +77,22 @@ do
   ok(#spawned == 0, 'injection: vim.system is never invoked with the payload', vim.inspect(spawned))
 end
 
+-- The guard must key off WHAT the prefix routes through, not its exact spelling: a
+-- differently-cased or path-qualified cmd.exe still re-parses the line identically, and an
+-- exact-match guard would silently fail OPEN for those shapes (spawning the payload) rather
+-- than closed. Nothing sets these shapes today -- this pins the predicate against a future
+-- prefix change regressing the guard away.
+for _, case in ipairs({
+  { label = 'an upper-cased CMD.EXE prefix', argv = { 'CMD.EXE', '/d', '/c', 'az.cmd' } },
+  { label = 'a path-qualified cmd.exe prefix', argv = { 'C:\\Windows\\System32\\cmd.exe', '/d', '/c', 'az.cmd' } },
+}) do
+  az.az_argv = case.argv
+  stub_system()
+  local decoded, err = az.list_threads({ id = 1, repositoryId = 'repo-guid', project = 'Foo&calc' })
+  ok(decoded == nil and err ~= nil, 'routing: ' .. case.label .. ' still rejects a project containing &', tostring(err))
+  ok(#spawned == 0, 'routing: ' .. case.label .. ' never spawns the payload', vim.inspect(spawned))
+end
+
 -- Every metacharacter cmd.exe re-parses, individually -- `&` is the one the issue proved
 -- live, the rest reach the same second parser (`|` pipes, `^` escapes, `<`/`>` redirect,
 -- `%` expands environment variables).

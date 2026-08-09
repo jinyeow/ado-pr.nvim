@@ -56,11 +56,20 @@ M.az_argv = vim.fn.has('win32') == 1 and { 'cmd.exe', '/d', '/c', 'az.cmd' } or 
 -- control character is legal in an ADO organization/project/repository name anyway.
 local CMD_METACHARS = '[&|^><%%()%c"]'
 
+-- Does this spawn prefix route the command line through cmd.exe's re-parse? Matched on the
+-- normalized basename (case-insensitive, path-qualified or bare, with or without .exe) rather
+-- than an exact literal so a future prefix shape like `CMD.EXE` or
+-- `C:\Windows\System32\cmd.exe` cannot silently disable the guard below (fail open).
+local function routes_through_cmd(prefix)
+  local base = prefix:lower():match('[^\\/]+$')
+  return base == 'cmd.exe' or base == 'cmd'
+end
+
 -- Returns (cmdline|nil, err|nil).
 local function az_cmdline(args)
   -- Derived from the prefix actually being spawned, not a parallel platform boolean: the
   -- guard is needed exactly when cmd.exe is the thing that will re-parse the line.
-  if M.az_argv[1] == 'cmd.exe' then
+  if routes_through_cmd(M.az_argv[1]) then
     for _, arg in ipairs(args) do
       local bad = arg:match(CMD_METACHARS)
       if bad then
