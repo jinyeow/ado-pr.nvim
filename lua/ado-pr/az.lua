@@ -54,6 +54,13 @@ M.az_argv = vim.fn.has('win32') == 1 and { 'cmd.exe', '/d', '/c', 'az.cmd' } or 
 -- line at a line break: the argument and everything after it silently vanish and az runs against
 -- a different scope than asked for. A range costs no more than the two reported bytes and no
 -- control character is legal in an ADO organization/project/repository name anyway.
+--
+-- A known over-rejection, accepted on purpose: `&`, `(` and `)` ARE legal in real ADO
+-- project/repository names, and a name carrying a space next to one of them (`R&D Team`,
+-- `Sales (EMEA)`) was always safe -- libuv quotes any space-carrying argv element and cmd.exe
+-- treats metacharacters inside a quoted region as literal text. They are rejected anyway:
+-- exempting "quoted-safe" values needs a hand-rolled model of cmd.exe's quote state, and that
+-- cleverness is exactly what opened the `"` breakout above. Blanket-reject is the safer trade.
 local CMD_METACHARS = '[&|^><%%()%c"]'
 
 -- Does this spawn prefix route the command line through cmd.exe's re-parse? Matched on the
@@ -73,11 +80,14 @@ local function az_cmdline(args)
     for _, arg in ipairs(args) do
       local bad = arg:match(CMD_METACHARS)
       if bad then
+        -- No provenance claim: this sees only a flat argv, so it cannot know whether the value
+        -- came from an explicit setup(), a session override, or auto-detection -- and setup()
+        -- outranks :AdoPrSetScope, so prescribing the latter alone could never clear the error.
         return nil,
           ('refusing to run az: argument "%s" contains the cmd.exe metacharacter "%s". '):format(arg, bad)
             .. 'On Windows az is spawned via cmd.exe, which would re-parse it as a command. '
-            .. "Check the organization/project/repository (auto-detected from this repo's git remote) "
-            .. 'and set it explicitly via :AdoPrSetScope.'
+            .. 'Check the organization/project/repository and correct it where it is set: '
+            .. 'your setup() config or :AdoPrSetScope.'
       end
     end
   end

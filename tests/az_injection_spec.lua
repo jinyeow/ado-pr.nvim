@@ -242,6 +242,22 @@ do
   config.setup({ organization = 'https://dev.azure.com/Org', api_version = '7.1' })
 end
 
+-- The other documented trade-off: `&`, `(` and `)` are LEGAL in real ADO project/repository
+-- names, and a name like `R&D Team` or `Sales (EMEA)` was always safe even before this guard
+-- existed -- the space makes libuv wrap the argv element in quotes, and cmd.exe treats
+-- metacharacters inside a quoted region as literal text (verified by spawning `cmd.exe /d /c`
+-- with these exact values). They are rejected anyway, deliberately: exempting "quoted-safe"
+-- values would need a hand-rolled model of cmd.exe's quote state, and that cleverness is
+-- exactly what opened the `"` breakout pinned above. This is a known-safe-but-rejected
+-- trade-off, not a bug; if the policy ever changes, change this assertion with it.
+for _, project in ipairs({ 'R&D Team', 'Sales (EMEA)' }) do
+  az.az_argv = WIN_ARGV
+  stub_system()
+  local decoded, err = az.list_threads({ id = 1, repositoryId = 'repo-guid', project = project })
+  ok(decoded == nil and err ~= nil, 'benign-but-rejected: legal ADO name "' .. project .. '" is still rejected', tostring(err))
+  ok(#spawned == 0, 'benign-but-rejected: legal ADO name "' .. project .. '" never spawns', vim.inspect(spawned))
+end
+
 -- Non-Windows: `az.az_argv` is `{ 'az' }`, exec'd with an argv array and no shell, so there is
 -- no second parse to defend against. The guard must not limit legitimate Unix project names.
 do
