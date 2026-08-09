@@ -88,6 +88,26 @@ for _, ch in ipairs({ '&', '|', '^', '>', '<', '%' }) do
   ok(#spawned == 0, 'injection: project containing ' .. ch .. ' never spawns', vim.inspect(spawned))
 end
 
+-- The second class cmd.exe re-parses, named rather than looped over raw because a bare
+-- control character makes an unreadable test name. `)` closes az.cmd's own
+-- `@IF EXIST ... ( ... %* ) ELSE ( ... )` wrapper early and breaks the batch parse
+-- ("calc.exe was unexpected at this time.", exit 255); a line break makes cmd.exe TRUNCATE
+-- the command line, silently dropping that argument and everything after it -- az then runs
+-- against the wrong scope. Both arrive the same way as `&`: uri_decode'd `%29`/`%0A`/`%0D`.
+for _, case in ipairs({
+  { label = 'a closing paren', payload = 'Foo)calc.exe' },
+  { label = 'an opening paren', payload = 'Foo(calc.exe' },
+  { label = 'an embedded LF', payload = 'Foo\ncalc.exe' },
+  { label = 'an embedded CRLF', payload = 'Foo\r\ncalc.exe' },
+  { label = 'an embedded NUL', payload = 'Foo\0calc.exe' },
+}) do
+  az.az_argv = WIN_ARGV
+  stub_system()
+  local decoded, err = az.list_threads({ id = 1, repositoryId = 'repo-guid', project = case.payload })
+  ok(decoded == nil and err ~= nil, 'injection: project containing ' .. case.label .. ' is rejected', tostring(err))
+  ok(#spawned == 0, 'injection: project containing ' .. case.label .. ' never spawns', vim.inspect(spawned))
+end
+
 -- The organization reaches argv through a different path (org_args, not the route
 -- parameters) and is equally attacker-controllable via the remote URL's org segment.
 do

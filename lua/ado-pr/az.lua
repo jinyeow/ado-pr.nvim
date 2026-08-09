@@ -42,7 +42,14 @@ M.az_argv = vim.fn.has('win32') == 1 and { 'cmd.exe', '/d', '/c', 'az.cmd' } or 
 -- shell -- there is no second parse, and legitimate Unix project names must not be limited.
 -- Rejected, never stripped: silently mangling a scope value would send `az` at the wrong
 -- project. `"` is not listed -- it is illegal in ADO names and outside the reported set.
-local CMD_METACHARS = '[&|^><%%]'
+-- `(`/`)` are listed because the real az.cmd wraps its body in `@IF EXIST ... ( ... %* ) ELSE
+-- ( ... )`, so a `)` (uri_decode'd `%29`) closes that block early and breaks the batch parse
+-- outright ("calc.exe was unexpected at this time.", exit 255). `%c` -- the C0 controls plus
+-- DEL -- because cmd.exe TRUNCATES its command line at a line break: the argument and
+-- everything after it silently vanish and az runs against a different scope than asked for.
+-- A range costs no more than the two reported bytes and no control character is legal in an
+-- ADO organization/project/repository name anyway.
+local CMD_METACHARS = '[&|^><%%()%c]'
 
 -- Returns (cmdline|nil, err|nil).
 local function az_cmdline(args)
