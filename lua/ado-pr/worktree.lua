@@ -133,9 +133,10 @@ function M.route(opts)
     if normalize(entry.path) == target and not entry.prunable then
       if not entry.detached then
         return nil,
-          ('review_worktree resolves to "%s", which is checked out on a branch -- reviewing there would detach it. Point review_worktree at a separate directory.'):format(
-            target
-          )
+          (
+            'review_worktree resolves to "%s", which is checked out on a branch -- reviewing there '
+            .. 'would detach it. Point review_worktree at a separate directory.'
+          ):format(target)
       end
       exists = true
     end
@@ -259,11 +260,10 @@ function M.checkout_branch(source_ref, head, cwd)
     local ancestor = vim.system(git_argv({ 'merge-base', '--is-ancestor', tip, head }), { text = true, cwd = cwd }):wait()
     if ancestor.code == 1 then
       return nil,
-        ('local branch %s is at %s and the PR head is %s, which is not a fast-forward -- resolve it manually (rebase, or delete the local branch) before reviewing'):format(
-          branch,
-          tip:sub(1, 8),
-          head:sub(1, 8)
-        )
+        (
+          'local branch %s is at %s and the PR head is %s, which is not a fast-forward -- resolve it '
+          .. 'manually (rebase, or delete the local branch) before reviewing'
+        ):format(branch, tip:sub(1, 8), head:sub(1, 8))
     elseif ancestor.code ~= 0 then
       local detail = (ancestor.stderr and ancestor.stderr ~= '') and vim.trim(ancestor.stderr) or ('exit ' .. ancestor.code)
       return nil, ('git merge-base --is-ancestor failed: %s'):format(detail)
