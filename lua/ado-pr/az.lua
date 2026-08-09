@@ -22,13 +22,54 @@ local config = require('ado-pr.config')
 local az_argv = vim.fn.has('win32') == 1 and { 'cmd.exe', '/d', '/c', 'az.cmd' } or { 'az' }
 M.az_argv = az_argv
 
+-- Whether the spawn above goes through cmd.exe -- the one fact the guard below depends on,
+-- named separately from the platform check so the two can never drift. Read through `M` (as
+-- M.az_argv already is) so the test suite can exercise BOTH branches on either OS; CI runs
+-- ubuntu-only, and a Windows-only guard tested only on Windows would ship unproven.
+M.routes_through_cmd = vim.fn.has('win32') == 1
+
+-- cmd.exe RE-PARSES the command line libuv hands it, splitting on its own metacharacters --
+-- a second parsing stage libuv's argv quoting (which only wraps spaces and quotes for the
+-- real .exe target) does not protect against. `Foo&calc` carries no space, so it arrives
+-- unwrapped and cmd runs `calc` as a second command. That payload is attacker-supplied, not
+-- user-supplied: organization/project/repository are auto-detected from the repo's git
+-- remote and vim.uri_decode'd (remote.parse_url), so `%26` in a cloned repo's origin URL
+-- becomes a live `&` (issue #64).
+--
+-- Guarding here rather than at config.resolve_organization/resolve_project/resolve_repository
+-- is deliberate: az_cmdline is the single point where argv crosses into cmd.exe, so it also
+-- covers values that never passed through config (the `project=`/`repositoryId=` route
+-- parameters read off a captured ctx, and anything added later) and cannot be bypassed by a
+-- new call site. Windows-only because on Unix `{ 'az' }` is exec'd with an argv array and no
+-- shell -- there is no second parse, and legitimate Unix project names must not be limited.
+-- Rejected, never stripped: silently mangling a scope value would send `az` at the wrong
+-- project. `"` is not listed -- it is illegal in ADO names and outside the reported set.
+local CMD_METACHARS = '[&|^><%%]'
+
+-- Returns (cmdline|nil, err|nil).
 local function az_cmdline(args)
-  return vim.list_extend(vim.deepcopy(az_argv), args)
+  if M.routes_through_cmd then
+    for _, arg in ipairs(args) do
+      local bad = arg:match(CMD_METACHARS)
+      if bad then
+        return nil,
+          ('refusing to run az: argument "%s" contains the cmd.exe metacharacter "%s". On Windows az is spawned via cmd.exe, which would re-parse it as a command. Check the organization/project/repository (auto-detected from this repo\'s git remote) and set it explicitly via :AdoPrSetScope.'):format(
+            arg,
+            bad
+          )
+      end
+    end
+  end
+  return vim.list_extend(vim.deepcopy(az_argv), args), nil
 end
 
 -- Run an az command; return (decoded_json|nil, err|nil).
 local function az_json(args)
-  local res = vim.system(az_cmdline(args), { text = true }):wait()
+  local cmd, cerr = az_cmdline(args)
+  if not cmd then
+    return nil, cerr
+  end
+  local res = vim.system(cmd, { text = true }):wait()
   if res.code ~= 0 then
     return nil, (res.stderr ~= '' and res.stderr or ('az exited ' .. res.code))
   end
@@ -122,7 +163,11 @@ end
 -- Checkout a PR's source branch into the CURRENT worktree (needs a clean tree).
 -- Intended to run from the user's dedicated detached `review` worktree.
 function M.checkout(id)
-  local res = vim.system(az_cmdline({ 'repos', 'pr', 'checkout', '--id', tostring(id) }), { text = true }):wait()
+  local cmd, cerr = az_cmdline({ 'repos', 'pr', 'checkout', '--id', tostring(id) })
+  if not cmd then
+    return false, cerr
+  end
+  local res = vim.system(cmd, { text = true }):wait()
   if res.code ~= 0 then
     return false, (res.stderr ~= '' and res.stderr or ('az exited ' .. res.code))
   end
@@ -138,7 +183,11 @@ function M.set_vote(id, vote)
     return false, serr
   end
   vim.list_extend(args, scope)
-  local res = vim.system(az_cmdline(args), { text = true }):wait()
+  local cmd, cerr = az_cmdline(args)
+  if not cmd then
+    return false, cerr
+  end
+  local res = vim.system(cmd, { text = true }):wait()
   return res.code == 0, (res.code ~= 0 and (res.stderr ~= '' and res.stderr or 'set-vote failed') or nil)
 end
 

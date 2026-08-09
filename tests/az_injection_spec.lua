@@ -1,0 +1,151 @@
+-- Tests for the cmd.exe metacharacter guard in ado-pr.az (issue #64).
+--
+-- The vulnerability: on Windows every `az` call is spawned as
+-- `cmd.exe /d /c az.cmd ...`, and cmd.exe RE-PARSES the command line libuv built,
+-- splitting on its own metacharacters. A project name auto-detected from a git remote
+-- (remote.parse_url uri_decodes it, so `%26` arrives as `&`) therefore reaches a second
+-- parser: a repo whose origin is `https://dev.azure.com/org/Foo%26calc/_git/repo` makes
+-- cmd.exe run `calc` as a second command. Cloning a repo and running `:AdoPr` is enough.
+--
+-- These assert on the OBSERVABLE contract of that guard: the az call returns an error AND
+-- `vim.system` is never reached at all. Invocation-counting is the point here, not an
+-- implementation detail -- "the payload never got spawned" is precisely the security
+-- property, and it is not visible in the return value alone (see the note at the top of
+-- tests/az_threads_spec.lua on when this project asserts on argv rather than returns).
+--
+-- Both platform branches are exercised on every OS by flipping `az.routes_through_cmd`,
+-- the same knob az.lua derives from `vim.fn.has('win32')`. CI is ubuntu-only, so without
+-- that the Windows-only guard would ship untested.
+package.path = './lua/?.lua;./lua/?/init.lua;' .. package.path
+
+local config = require('ado-pr.config')
+local az = require('ado-pr.az')
+
+local failures, count = {}, 0
+local function ok(cond, name, detail)
+  count = count + 1
+  if not cond then
+    table.insert(failures, name .. (detail and ('  (' .. detail .. ')') or ''))
+  end
+end
+
+local real_system = vim.system
+local real_routing = az.routes_through_cmd
+
+-- Records every spawn so a test can assert the malicious argv never reached one.
+local spawned
+local function stub_system()
+  spawned = {}
+  vim.system = function(cmd, _opts)
+    table.insert(spawned, cmd)
+    return {
+      wait = function()
+        return { code = 0, stdout = '{"count":0,"value":[]}', stderr = '' }
+      end,
+    }
+  end
+end
+
+local function argv_contains(cmd, needle)
+  for _, a in ipairs(cmd or {}) do
+    if a == needle then
+      return true
+    end
+  end
+  return false
+end
+
+config.setup({ organization = 'https://dev.azure.com/Org', api_version = '7.1' })
+
+-- The reported exploit, end to end: `Foo&calc` as the project must never be spawned.
+do
+  az.routes_through_cmd = true
+  stub_system()
+  local decoded, err = az.list_threads({ id = 21121, repositoryId = 'repo-guid', project = 'Foo&calc' })
+  ok(decoded == nil, 'injection: list_threads returns nil for a project containing &', vim.inspect(decoded))
+  ok(err ~= nil and err:find('&', 1, true) ~= nil, 'injection: the error names the offending character', tostring(err))
+  ok(#spawned == 0, 'injection: vim.system is never invoked with the payload', vim.inspect(spawned))
+end
+
+-- Every metacharacter cmd.exe re-parses, individually -- `&` is the one the issue proved
+-- live, the rest reach the same second parser (`|` pipes, `^` escapes, `<`/`>` redirect,
+-- `%` expands environment variables).
+for _, ch in ipairs({ '&', '|', '^', '>', '<', '%' }) do
+  az.routes_through_cmd = true
+  stub_system()
+  local decoded, err = az.list_threads({ id = 1, repositoryId = 'repo-guid', project = 'Proj' .. ch .. 'x' })
+  ok(decoded == nil and err ~= nil, 'injection: project containing ' .. ch .. ' is rejected', tostring(err))
+  ok(#spawned == 0, 'injection: project containing ' .. ch .. ' never spawns', vim.inspect(spawned))
+end
+
+-- The organization reaches argv through a different path (org_args, not the route
+-- parameters) and is equally attacker-controllable via the remote URL's org segment.
+do
+  az.routes_through_cmd = true
+  config.setup({ organization = 'https://dev.azure.com/Org&calc', api_version = '7.1' })
+  stub_system()
+  local decoded, err = az.list_threads({ id = 1, repositoryId = 'repo-guid', project = 'Proj' })
+  ok(decoded == nil and err ~= nil, 'injection: organization containing & is rejected', tostring(err))
+  ok(#spawned == 0, 'injection: malicious organization never spawns', vim.inspect(spawned))
+end
+
+-- Repository, the third detected field -- it lands in argv via `--repository`.
+do
+  az.routes_through_cmd = true
+  config.setup({ organization = 'https://dev.azure.com/Org', project = 'Proj', repository = 'Repo|calc', api_version = '7.1' })
+  stub_system()
+  local decoded, err = az.list_prs()
+  ok(decoded == nil and err ~= nil, 'injection: repository containing | is rejected', tostring(err))
+  ok(#spawned == 0, 'injection: malicious repository never spawns', vim.inspect(spawned))
+end
+
+-- set_vote spawns through vim.system directly rather than az_json, so it needs its own
+-- proof that the guard covers it (it returns false, not nil, on failure).
+do
+  az.routes_through_cmd = true
+  config.setup({ organization = 'https://dev.azure.com/Org&calc', project = 'Proj', api_version = '7.1' })
+  stub_system()
+  local sent, err = az.set_vote(7, 'approve')
+  ok(sent == false and err ~= nil, 'injection: set_vote with a malicious organization is rejected', tostring(err))
+  ok(#spawned == 0, 'injection: set_vote never spawns the payload', vim.inspect(spawned))
+end
+
+-- Regression guard for the bug az.lua:14-21 already fixed: project names with spaces are
+-- routine in ADO ('TSC Cloud Platform Engineering') and MUST still spawn. A guard that
+-- over-rejects would silently re-break the case that forced the cmd.exe wrapper in.
+do
+  az.routes_through_cmd = true
+  config.setup({ organization = 'https://dev.azure.com/Org', api_version = '7.1' })
+  stub_system()
+  local decoded, err = az.list_threads({ id = 1, repositoryId = 'repo-guid', project = 'TSC Cloud Platform Engineering' })
+  ok(decoded ~= nil and err == nil, 'benign: a project name with spaces still runs', tostring(err))
+  ok(#spawned == 1, 'benign: exactly one spawn', vim.inspect(spawned))
+  ok(
+    argv_contains(spawned[1], 'project=TSC Cloud Platform Engineering'),
+    'benign: the project reaches argv unmodified -- rejected, never silently stripped',
+    vim.inspect(spawned[1])
+  )
+end
+
+-- Non-Windows: `az_argv` is `{ 'az' }`, exec'd with an argv array and no shell, so there is
+-- no second parse to defend against. The guard must not limit legitimate Unix project names.
+do
+  az.routes_through_cmd = false
+  stub_system()
+  local decoded, err = az.list_threads({ id = 1, repositoryId = 'repo-guid', project = 'Foo&calc' })
+  ok(decoded ~= nil and err == nil, 'unix: no cmd.exe re-parse, so & is not rejected', tostring(err))
+  ok(argv_contains(spawned[1] or {}, 'project=Foo&calc'), 'unix: the value passes through untouched', vim.inspect(spawned[1]))
+end
+
+vim.system = real_system
+az.routes_through_cmd = real_routing
+
+if #failures > 0 then
+  io.stderr:write(('FAIL %d/%d\n'):format(#failures, count))
+  for _, f in ipairs(failures) do
+    io.stderr:write('  - ' .. f .. '\n')
+  end
+  os.exit(1)
+end
+io.write(('ok  %d assertions\n'):format(count))
+os.exit(0)
