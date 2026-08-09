@@ -19,16 +19,92 @@ local config = require('ado-pr.config')
 -- with spaces went into --route-parameters. Spawning cmd.exe (a real .exe)
 -- explicitly takes libuv's normal argv quoting, and cmd resolves az.cmd from
 -- PATH (a space-free token).
-local az_argv = vim.fn.has('win32') == 1 and { 'cmd.exe', '/d', '/c', 'az.cmd' } or { 'az' }
-M.az_argv = az_argv
+--
+-- Exported, and read back through `M` everywhere below rather than closed over: this one
+-- field is both the spawn prefix AND the fact the guard keys off, so the test suite can
+-- swap it to exercise BOTH platform branches on either OS. CI runs ubuntu-only, and a
+-- Windows-only guard tested only on Windows would ship unproven.
+M.az_argv = vim.fn.has('win32') == 1 and { 'cmd.exe', '/d', '/c', 'az.cmd' } or { 'az' }
 
+-- cmd.exe RE-PARSES the command line libuv hands it, splitting on its own metacharacters --
+-- a second parsing stage libuv's argv quoting (which only wraps spaces and quotes for the
+-- real .exe target) does not protect against. `Foo&calc` carries no space, so it arrives
+-- unwrapped and cmd runs `calc` as a second command. That payload is attacker-supplied, not
+-- user-supplied: organization/project/repository are auto-detected from the repo's git
+-- remote and vim.uri_decode'd (remote.parse_url), so `%26` in a cloned repo's origin URL
+-- becomes a live `&` (issue #64).
+--
+-- Guarding here rather than at config.resolve_organization/resolve_project/resolve_repository
+-- is deliberate: az_cmdline is the single point where argv crosses into cmd.exe, so it also
+-- covers values that never passed through config (the `project=`/`repositoryId=` route
+-- parameters read off a captured ctx, and anything added later) and cannot be bypassed by a
+-- new call site. Windows-only because on Unix `{ 'az' }` is exec'd with an argv array and no
+-- shell -- there is no second parse, and legitimate Unix project names must not be limited.
+-- Rejected, never stripped: silently mangling a scope value would send `az` at the wrong
+-- project. `"` is listed because a value shaped `Foo" & echo X & "Bar` breaks OUT of libuv's
+-- argv quoting on the real spawn path and runs `echo X` as a genuine second command -- verified
+-- live, not reasoned: `echo`'s output appeared in the spawned process's actual stdout (issue #64
+-- follow-up). The old exclusion ("illegal in ADO names") was never sound -- the payload arrives
+-- uri_decode'd off a git remote and is never validated against ADO's naming rules -- so the
+-- quote is blanket-rejected like the rest, no attempt to reason about quote state or balance
+-- (that cleverness is exactly what left the hole). `(`/`)` are listed because the real az.cmd
+-- wraps its body in `@IF EXIST ... ( ... %* ) ELSE ( ... )`, so a `)` (uri_decode'd `%29`)
+-- closes that block early and breaks the batch parse outright ("calc.exe was unexpected at this
+-- time.", exit 255). `%c` -- the C0 controls plus DEL -- because cmd.exe TRUNCATES its command
+-- line at a line break: the argument and everything after it silently vanish and az runs against
+-- a different scope than asked for. A range costs no more than the two reported bytes and no
+-- control character is legal in an ADO organization/project/repository name anyway.
+--
+-- A known over-rejection, accepted on purpose: `&`, `(` and `)` ARE legal in real ADO
+-- project/repository names, and a name carrying a space next to one of them (`R&D Team`,
+-- `Sales (EMEA)`) was always safe -- libuv quotes any space-carrying argv element and cmd.exe
+-- treats metacharacters inside a quoted region as literal text. They are rejected anyway:
+-- exempting "quoted-safe" values needs a hand-rolled model of cmd.exe's quote state, and that
+-- cleverness is exactly what opened the `"` breakout above. Blanket-reject is the safer trade.
+local CMD_METACHARS = '[&|^><%%()%c"]'
+
+-- Does this spawn prefix route the command line through cmd.exe's re-parse? Matched on the
+-- normalized basename (case-insensitive, path-qualified or bare, with or without .exe) rather
+-- than an exact literal so a future prefix shape like `CMD.EXE` or
+-- `C:\Windows\System32\cmd.exe` cannot silently disable the guard below (fail open).
+local function routes_through_cmd(prefix)
+  local base = prefix:lower():match('[^\\/]+$')
+  return base == 'cmd.exe' or base == 'cmd'
+end
+
+-- Returns (cmdline|nil, err|nil).
 local function az_cmdline(args)
-  return vim.list_extend(vim.deepcopy(az_argv), args)
+  -- Derived from the prefix actually being spawned, not a parallel platform boolean: the
+  -- guard is needed exactly when cmd.exe is the thing that will re-parse the line.
+  if routes_through_cmd(M.az_argv[1]) then
+    for _, arg in ipairs(args) do
+      local bad = arg:match(CMD_METACHARS)
+      if bad then
+        -- No provenance claim: this sees only a flat argv, so it cannot know whether the value
+        -- came from an explicit setup(), a session override, or auto-detection -- and setup()
+        -- outranks :AdoPrSetScope, so prescribing the latter alone could never clear the error.
+        -- Nor is the value necessarily a scope at all: post_thread's `--in-file` tempfile path
+        -- (vim.fn.tempname(), derived from %TEMP%) flows through here too, and no scope edit
+        -- can ever clear a rejection caused by that path.
+        return nil,
+          ('refusing to run az: argument "%s" contains the cmd.exe metacharacter "%s". '):format(arg, bad)
+            .. 'On Windows az is spawned via cmd.exe, which would re-parse it as a command. '
+            .. 'If it is an organization/project/repository, correct it where it is set: '
+            .. 'your setup() config or :AdoPrSetScope. If it is a file path, point your '
+            .. 'TEMP/TMP environment variables at a directory without these characters.'
+      end
+    end
+  end
+  return vim.list_extend(vim.deepcopy(M.az_argv), args), nil
 end
 
 -- Run an az command; return (decoded_json|nil, err|nil).
 local function az_json(args)
-  local res = vim.system(az_cmdline(args), { text = true }):wait()
+  local cmd, cerr = az_cmdline(args)
+  if not cmd then
+    return nil, cerr
+  end
+  local res = vim.system(cmd, { text = true }):wait()
   if res.code ~= 0 then
     return nil, (res.stderr ~= '' and res.stderr or ('az exited ' .. res.code))
   end
@@ -122,7 +198,11 @@ end
 -- Checkout a PR's source branch into the CURRENT worktree (needs a clean tree).
 -- Intended to run from the user's dedicated detached `review` worktree.
 function M.checkout(id)
-  local res = vim.system(az_cmdline({ 'repos', 'pr', 'checkout', '--id', tostring(id) }), { text = true }):wait()
+  local cmd, cerr = az_cmdline({ 'repos', 'pr', 'checkout', '--id', tostring(id) })
+  if not cmd then
+    return false, cerr
+  end
+  local res = vim.system(cmd, { text = true }):wait()
   if res.code ~= 0 then
     return false, (res.stderr ~= '' and res.stderr or ('az exited ' .. res.code))
   end
@@ -138,7 +218,11 @@ function M.set_vote(id, vote)
     return false, serr
   end
   vim.list_extend(args, scope)
-  local res = vim.system(az_cmdline(args), { text = true }):wait()
+  local cmd, cerr = az_cmdline(args)
+  if not cmd then
+    return false, cerr
+  end
+  local res = vim.system(cmd, { text = true }):wait()
   return res.code == 0, (res.code ~= 0 and (res.stderr ~= '' and res.stderr or 'set-vote failed') or nil)
 end
 
