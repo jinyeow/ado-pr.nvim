@@ -55,8 +55,9 @@ This decision covers the full anchor design, delivered across two tickets:
 [#61](https://github.com/jinyeow/ado-pr.nvim/issues/61) ships the line-range write
 path (shipped — `anchor.resolve` returns `{ filePath, side, line_start, line_end }`
 and `az.lua` posts `offset = 1` on both ends); the column/character-offset work
-below is accepted here but implemented separately as
-[#62](https://github.com/jinyeow/ado-pr.nvim/issues/62) (open, not yet shipped).
+below is accepted here and implemented separately as
+[#62](https://github.com/jinyeow/ado-pr.nvim/issues/62) (shipped — `anchor.resolve`
+now also returns `col_start`, `col_end`).
 
 - **`:AdoPrComment` takes `-range`.** `:AdoPrComment` (no range) stays single-line;
   `:'<,'>AdoPrComment` reads `o.line1`/`o.line2` for the line span. Neovim resolves
@@ -72,7 +73,7 @@ below is accepted here but implemented separately as
   exactly one diffview window (left or right), so the "cross-side selection" question
   raised in #51 does not arise through this trigger — there is no code path that could
   construct one.
-- **Column offsets are decided here, implemented as #62 (not yet shipped)** — in
+- **Column offsets are decided here, implemented as #62 (shipped)** — in
   scope for this ADR rather than deferred as an open question, now that their
   semantics are mostly confirmed rather than assumed (the one open gap — codepoint
   vs. UTF-16 code-unit counting, see Context — is carried forward as a documented

@@ -12,7 +12,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        neovim_version: [stable, nightly]
+        neovim_version: [v0.10.4, stable, nightly]
     steps:
       - uses: actions/checkout@v4
 

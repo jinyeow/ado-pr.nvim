@@ -149,14 +149,15 @@ end
 --   status 1 = active; commentType 1 = text; a one-based line/offset on the
 --   right (new) side or the left (old) side, never both.
 --   ctx:    { id, repositoryId, project } (see ado-pr.state)
---   anchor: { filePath = '/rel', side = 'right'|'left', line_start, line_end } (see ado-pr.anchor)
+--   anchor: { filePath = '/rel', side = 'right'|'left', line_start, line_end, col_start,
+--             col_end } (see ado-pr.anchor)
 -- Returns (thread_id|nil, err|nil).
 function M.post_thread(ctx, anchor, content)
   -- Distinct start/end positions -- a single-line anchor has line_start == line_end, so
-  -- this covers both without a separate code path. Column offsets stay full-line (offset:
-  -- 1 on both ends) in this ticket; sub-line precision is issue #62.
-  local pos_start = { line = anchor.line_start, offset = 1 }
-  local pos_end = { line = anchor.line_end, offset = 1 }
+  -- this covers both without a separate code path. col_start/col_end are already
+  -- ADO's 1-based, inclusive, UTF-16 offsets (converted in anchor.lua, issue #62).
+  local pos_start = { line = anchor.line_start, offset = anchor.col_start }
+  local pos_end = { line = anchor.line_end, offset = anchor.col_end }
   local thread_context = { filePath = anchor.filePath }
   if anchor.side == 'left' then
     thread_context.leftFileStart, thread_context.leftFileEnd = pos_start, pos_end
