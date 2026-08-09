@@ -13,9 +13,9 @@
 -- property, and it is not visible in the return value alone (see the note at the top of
 -- tests/az_threads_spec.lua on when this project asserts on argv rather than returns).
 --
--- Both platform branches are exercised on every OS by flipping `az.routes_through_cmd`,
--- the same knob az.lua derives from `vim.fn.has('win32')`. CI is ubuntu-only, so without
--- that the Windows-only guard would ship untested.
+-- Both platform branches are exercised on every OS by swapping `az.az_argv` between its two
+-- shapes -- the same field az.lua derives from `vim.fn.has('win32')` and the one the guard
+-- keys off. CI is ubuntu-only, so without that the Windows-only guard would ship untested.
 package.path = './lua/?.lua;./lua/?/init.lua;' .. package.path
 
 local config = require('ado-pr.config')
@@ -30,7 +30,12 @@ local function ok(cond, name, detail)
 end
 
 local real_system = vim.system
-local real_routing = az.routes_through_cmd
+local real_az_argv = az.az_argv
+
+-- Both spawn shapes, named once: tests select a branch by assigning one of these to
+-- `az.az_argv`, the single field that drives BOTH the guard and the built cmdline.
+local WIN_ARGV = { 'cmd.exe', '/d', '/c', 'az.cmd' }
+local UNIX_ARGV = { 'az' }
 
 -- Records every spawn so a test can assert the malicious argv never reached one.
 local spawned
@@ -57,9 +62,14 @@ end
 
 config.setup({ organization = 'https://dev.azure.com/Org', api_version = '7.1' })
 
+-- Before any test swaps the field: az.lua's own module-load derivation must match the real
+-- platform. Everything below assigns `az.az_argv` by hand, so without this the whole file
+-- could pass while the shipped default picked the wrong branch on whatever OS CI runs.
+ok((az.az_argv[1] == 'cmd.exe') == (vim.fn.has('win32') == 1), 'module load: the cmd.exe prefix is chosen iff the platform is win32', vim.inspect(az.az_argv))
+
 -- The reported exploit, end to end: `Foo&calc` as the project must never be spawned.
 do
-  az.routes_through_cmd = true
+  az.az_argv = WIN_ARGV
   stub_system()
   local decoded, err = az.list_threads({ id = 21121, repositoryId = 'repo-guid', project = 'Foo&calc' })
   ok(decoded == nil, 'injection: list_threads returns nil for a project containing &', vim.inspect(decoded))
@@ -71,7 +81,7 @@ end
 -- live, the rest reach the same second parser (`|` pipes, `^` escapes, `<`/`>` redirect,
 -- `%` expands environment variables).
 for _, ch in ipairs({ '&', '|', '^', '>', '<', '%' }) do
-  az.routes_through_cmd = true
+  az.az_argv = WIN_ARGV
   stub_system()
   local decoded, err = az.list_threads({ id = 1, repositoryId = 'repo-guid', project = 'Proj' .. ch .. 'x' })
   ok(decoded == nil and err ~= nil, 'injection: project containing ' .. ch .. ' is rejected', tostring(err))
@@ -81,7 +91,7 @@ end
 -- The organization reaches argv through a different path (org_args, not the route
 -- parameters) and is equally attacker-controllable via the remote URL's org segment.
 do
-  az.routes_through_cmd = true
+  az.az_argv = WIN_ARGV
   config.setup({ organization = 'https://dev.azure.com/Org&calc', api_version = '7.1' })
   stub_system()
   local decoded, err = az.list_threads({ id = 1, repositoryId = 'repo-guid', project = 'Proj' })
@@ -91,7 +101,7 @@ end
 
 -- Repository, the third detected field -- it lands in argv via `--repository`.
 do
-  az.routes_through_cmd = true
+  az.az_argv = WIN_ARGV
   config.setup({ organization = 'https://dev.azure.com/Org', project = 'Proj', repository = 'Repo|calc', api_version = '7.1' })
   stub_system()
   local decoded, err = az.list_prs()
@@ -102,7 +112,7 @@ end
 -- set_vote spawns through vim.system directly rather than az_json, so it needs its own
 -- proof that the guard covers it (it returns false, not nil, on failure).
 do
-  az.routes_through_cmd = true
+  az.az_argv = WIN_ARGV
   config.setup({ organization = 'https://dev.azure.com/Org&calc', project = 'Proj', api_version = '7.1' })
   stub_system()
   local sent, err = az.set_vote(7, 'approve')
@@ -114,7 +124,7 @@ end
 -- routine in ADO ('TSC Cloud Platform Engineering') and MUST still spawn. A guard that
 -- over-rejects would silently re-break the case that forced the cmd.exe wrapper in.
 do
-  az.routes_through_cmd = true
+  az.az_argv = WIN_ARGV
   config.setup({ organization = 'https://dev.azure.com/Org', api_version = '7.1' })
   stub_system()
   local decoded, err = az.list_threads({ id = 1, repositoryId = 'repo-guid', project = 'TSC Cloud Platform Engineering' })
@@ -127,10 +137,10 @@ do
   )
 end
 
--- Non-Windows: `az_argv` is `{ 'az' }`, exec'd with an argv array and no shell, so there is
+-- Non-Windows: `az.az_argv` is `{ 'az' }`, exec'd with an argv array and no shell, so there is
 -- no second parse to defend against. The guard must not limit legitimate Unix project names.
 do
-  az.routes_through_cmd = false
+  az.az_argv = UNIX_ARGV
   stub_system()
   local decoded, err = az.list_threads({ id = 1, repositoryId = 'repo-guid', project = 'Foo&calc' })
   ok(decoded ~= nil and err == nil, 'unix: no cmd.exe re-parse, so & is not rejected', tostring(err))
@@ -138,7 +148,7 @@ do
 end
 
 vim.system = real_system
-az.routes_through_cmd = real_routing
+az.az_argv = real_az_argv
 
 if #failures > 0 then
   io.stderr:write(('FAIL %d/%d\n'):format(#failures, count))

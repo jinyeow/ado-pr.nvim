@@ -19,14 +19,12 @@ local config = require('ado-pr.config')
 -- with spaces went into --route-parameters. Spawning cmd.exe (a real .exe)
 -- explicitly takes libuv's normal argv quoting, and cmd resolves az.cmd from
 -- PATH (a space-free token).
-local az_argv = vim.fn.has('win32') == 1 and { 'cmd.exe', '/d', '/c', 'az.cmd' } or { 'az' }
-M.az_argv = az_argv
-
--- Whether the spawn above goes through cmd.exe -- the one fact the guard below depends on,
--- named separately from the platform check so the two can never drift. Read through `M` (as
--- M.az_argv already is) so the test suite can exercise BOTH branches on either OS; CI runs
--- ubuntu-only, and a Windows-only guard tested only on Windows would ship unproven.
-M.routes_through_cmd = vim.fn.has('win32') == 1
+--
+-- Exported, and read back through `M` everywhere below rather than closed over: this one
+-- field is both the spawn prefix AND the fact the guard keys off, so the test suite can
+-- swap it to exercise BOTH platform branches on either OS. CI runs ubuntu-only, and a
+-- Windows-only guard tested only on Windows would ship unproven.
+M.az_argv = vim.fn.has('win32') == 1 and { 'cmd.exe', '/d', '/c', 'az.cmd' } or { 'az' }
 
 -- cmd.exe RE-PARSES the command line libuv hands it, splitting on its own metacharacters --
 -- a second parsing stage libuv's argv quoting (which only wraps spaces and quotes for the
@@ -48,7 +46,9 @@ local CMD_METACHARS = '[&|^><%%]'
 
 -- Returns (cmdline|nil, err|nil).
 local function az_cmdline(args)
-  if M.routes_through_cmd then
+  -- Derived from the prefix actually being spawned, not a parallel platform boolean: the
+  -- guard is needed exactly when cmd.exe is the thing that will re-parse the line.
+  if M.az_argv[1] == 'cmd.exe' then
     for _, arg in ipairs(args) do
       local bad = arg:match(CMD_METACHARS)
       if bad then
@@ -60,7 +60,7 @@ local function az_cmdline(args)
       end
     end
   end
-  return vim.list_extend(vim.deepcopy(az_argv), args), nil
+  return vim.list_extend(vim.deepcopy(M.az_argv), args), nil
 end
 
 -- Run an az command; return (decoded_json|nil, err|nil).
