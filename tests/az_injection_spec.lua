@@ -111,6 +111,22 @@ for _, case in ipairs({
   ok(#spawned == 0, 'injection: project containing ' .. case.label .. ' never spawns', vim.inspect(spawned))
 end
 
+-- The double-quote, verified live as a working exploit: a value shaped `Foo" & echo X & "Bar`
+-- breaks out of libuv's argv quoting on the real cmd.exe spawn path and runs `echo X` as a
+-- genuine second command (issue #64 follow-up). The payload here carries a `"` and spaces but
+-- NO other already-rejected metacharacter, so it isolates the quote guard: on the current
+-- (unfixed) set `[&|^><%%()%c]` this value spawns untouched, and only once `"` joins the set
+-- does it reject. A payload with `&` would prove nothing -- the existing `&` guard would catch
+-- it regardless of the quote.
+do
+  az.az_argv = WIN_ARGV
+  config.setup({ organization = 'https://dev.azure.com/Org', api_version = '7.1' })
+  stub_system()
+  local decoded, err = az.list_threads({ id = 1, repositoryId = 'repo-guid', project = 'Foo" Bar' })
+  ok(decoded == nil and err ~= nil and err:find('"', 1, true) ~= nil, 'injection: project containing a double-quote is rejected by name', tostring(err))
+  ok(#spawned == 0, 'injection: project containing a double-quote never spawns', vim.inspect(spawned))
+end
+
 -- The organization reaches argv through a different path (org_args, not the route
 -- parameters) and is equally attacker-controllable via the remote URL's org segment.
 do

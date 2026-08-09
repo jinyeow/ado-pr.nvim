@@ -41,15 +41,20 @@ M.az_argv = vim.fn.has('win32') == 1 and { 'cmd.exe', '/d', '/c', 'az.cmd' } or 
 -- new call site. Windows-only because on Unix `{ 'az' }` is exec'd with an argv array and no
 -- shell -- there is no second parse, and legitimate Unix project names must not be limited.
 -- Rejected, never stripped: silently mangling a scope value would send `az` at the wrong
--- project. `"` is not listed -- it is illegal in ADO names and outside the reported set.
--- `(`/`)` are listed because the real az.cmd wraps its body in `@IF EXIST ... ( ... %* ) ELSE
--- ( ... )`, so a `)` (uri_decode'd `%29`) closes that block early and breaks the batch parse
--- outright ("calc.exe was unexpected at this time.", exit 255). `%c` -- the C0 controls plus
--- DEL -- because cmd.exe TRUNCATES its command line at a line break: the argument and
--- everything after it silently vanish and az runs against a different scope than asked for.
--- A range costs no more than the two reported bytes and no control character is legal in an
--- ADO organization/project/repository name anyway.
-local CMD_METACHARS = '[&|^><%%()%c]'
+-- project. `"` is listed because a value shaped `Foo" & echo X & "Bar` breaks OUT of libuv's
+-- argv quoting on the real spawn path and runs `echo X` as a genuine second command -- verified
+-- live, not reasoned: `echo`'s output appeared in the spawned process's actual stdout (issue #64
+-- follow-up). The old exclusion ("illegal in ADO names") was never sound -- the payload arrives
+-- uri_decode'd off a git remote and is never validated against ADO's naming rules -- so the
+-- quote is blanket-rejected like the rest, no attempt to reason about quote state or balance
+-- (that cleverness is exactly what left the hole). `(`/`)` are listed because the real az.cmd
+-- wraps its body in `@IF EXIST ... ( ... %* ) ELSE ( ... )`, so a `)` (uri_decode'd `%29`)
+-- closes that block early and breaks the batch parse outright ("calc.exe was unexpected at this
+-- time.", exit 255). `%c` -- the C0 controls plus DEL -- because cmd.exe TRUNCATES its command
+-- line at a line break: the argument and everything after it silently vanish and az runs against
+-- a different scope than asked for. A range costs no more than the two reported bytes and no
+-- control character is legal in an ADO organization/project/repository name anyway.
+local CMD_METACHARS = '[&|^><%%()%c"]'
 
 -- Returns (cmdline|nil, err|nil).
 local function az_cmdline(args)
