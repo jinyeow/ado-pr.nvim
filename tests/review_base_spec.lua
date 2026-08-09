@@ -62,6 +62,10 @@ end
 -- (fetch before diff) is assertable, not just presence.
 local calls
 local checkout_result, show_result, fetch_result, revparse_result, threads_result
+-- The local branch's current tip (`rev-parse --verify --quiet refs/heads/<branch>`) and the
+-- ff-ability verdict (`merge-base --is-ancestor <tip> <head>`, exit 0 = ancestor,
+-- 1 = diverged), so the at-head / stale / diverged arms of checkout_branch are all reachable.
+local verify_result, is_ancestor_result, merge_result
 
 -- The git argv with any leading `-c <option>` pairs dropped, so the dispatch below sees the
 -- subcommand whether the caller is worktree.lua (which always prefixes
@@ -101,9 +105,11 @@ local function stub_system()
         -- The detached review-worktree route has its own spec, tests/review_worktree_spec.lua.
         return waits({ code = 0, stdout = vim.fn.getcwd() .. '\n', stderr = '' })
       elseif args[1] == 'rev-parse' and args[2] == '--verify' then
-        return waits({ code = 0, stdout = 'deadbeef\n', stderr = '' })
-      elseif args[1] == 'rev-parse' and args[2] == 'HEAD' then
-        return waits({ code = 0, stdout = 'deadbeef\n', stderr = '' })
+        return waits(verify_result)
+      elseif args[1] == 'merge-base' then
+        return waits(is_ancestor_result)
+      elseif args[1] == 'merge' then
+        return waits(merge_result)
       elseif args[1] == 'worktree' then
         return waits({ code = 0, stdout = 'worktree ' .. vim.fn.getcwd():gsub('\\', '/') .. '\nbranch refs/heads/main\n', stderr = '' })
       elseif args[1] == 'checkout' then
@@ -156,6 +162,11 @@ local function reset(opts)
   stub_cmd()
   stub_notify()
   checkout_result = { code = 0, stdout = '', stderr = '' }
+  -- Default: the local branch already sits at the fetched PR head (revparse_result below),
+  -- i.e. the common re-review case that must stay a plain `git checkout <branch>`.
+  verify_result = (opts and opts.verify_result) or { code = 0, stdout = 'deadbeef\n', stderr = '' }
+  is_ancestor_result = (opts and opts.is_ancestor_result) or { code = 0, stdout = '', stderr = '' }
+  merge_result = (opts and opts.merge_result) or { code = 0, stdout = '', stderr = '' }
   show_result = {
     code = 0,
     stdout = vim.json.encode({
@@ -213,7 +224,9 @@ do
   ok(source_fetch_idx ~= nil, 'happy: the PR source branch is fetched')
   if source_fetch_idx then
     ok(
-      vim.deep_equal(calls[source_fetch_idx].cmd, { 'git', 'fetch', 'origin', 'refs/heads/pr-branch' }),
+      -- Compared through git_args so a leading `-c <option>` guard on the fetch is not part
+      -- of the contract this assertion pins; the subcommand and its operands are.
+      vim.deep_equal(git_args(calls[source_fetch_idx].cmd), { 'fetch', 'origin', 'refs/heads/pr-branch' }),
       'happy: source fetch argv',
       vim.inspect(calls[source_fetch_idx].cmd)
     )
@@ -250,7 +263,7 @@ do
   if fetch_idx then
     local fetch_call = calls[fetch_idx]
     ok(
-      vim.deep_equal(fetch_call.cmd, { 'git', 'fetch', 'origin', 'refs/heads/develop' }),
+      vim.deep_equal(git_args(fetch_call.cmd), { 'fetch', 'origin', 'refs/heads/develop' }),
       'happy: fetch argv (remote + resolved target ref)',
       vim.inspect(fetch_call.cmd)
     )
@@ -306,6 +319,98 @@ do
   ok(vim.deep_equal(view_fns, { 'attach' }), 'happy: view attached', vim.inspect(view_fns))
 end
 
+-- The plain route's existing-local-branch arm. `az repos pr checkout` (the command this
+-- replaced) did fetch -> checkout -> pull, so a stale-but-fast-forwardable local branch was
+-- silently brought up to the PR head and opened. These three cases pin that back, and pin
+-- that the ff-ability verdict is taken BEFORE anything mutates the worktree.
+local function git_call(subcommand, second)
+  return index_of(function(c)
+    return c.kind == 'system' and c.cmd[1] == 'git' and vim.tbl_contains(c.cmd, subcommand) and (not second or vim.tbl_contains(c.cmd, second))
+  end)
+end
+local function error_msg()
+  for _, n in ipairs(notifications) do
+    if n.level == vim.log.levels.ERROR then
+      return n.msg
+    end
+  end
+  return nil
+end
+
+-- (a) Already at the PR head: unchanged behavior -- a plain checkout, nothing merged.
+do
+  reset()
+  review.open(70)
+
+  local checkout_idx = git_call('checkout')
+  ok(checkout_idx ~= nil, 'at head: the existing branch is checked out')
+  if checkout_idx then
+    ok(
+      vim.deep_equal(calls[checkout_idx].cmd, { 'git', '-c', 'submodule.recurse=false', 'checkout', 'pr-branch' }),
+      'at head: a plain checkout, no -b',
+      vim.inspect(calls[checkout_idx].cmd)
+    )
+  end
+  ok(git_call('merge') == nil, 'at head: nothing is merged')
+  ok(git_call('merge-base') == nil, 'at head: no ff-ability check is needed')
+  ok(#cmd_calls() == 1, 'at head: the review opens', #cmd_calls())
+end
+
+-- (b) Stale but fast-forwardable: the branch is brought up to the PR head and the review
+-- opens, rather than aborting and telling the user to fix it by hand.
+do
+  reset({ verify_result = { code = 0, stdout = 'cafebabe\n', stderr = '' } })
+  review.open(71)
+
+  local ancestor_idx = git_call('merge-base')
+  ok(ancestor_idx ~= nil, 'stale: ff-ability is checked')
+  if ancestor_idx then
+    ok(
+      vim.deep_equal(calls[ancestor_idx].cmd, { 'git', '-c', 'submodule.recurse=false', 'merge-base', '--is-ancestor', 'cafebabe', 'deadbeef' }),
+      'stale: is-ancestor compares the branch tip against the PR head',
+      vim.inspect(calls[ancestor_idx].cmd)
+    )
+  end
+  local checkout_idx = git_call('checkout')
+  ok(checkout_idx ~= nil, 'stale: the branch is checked out')
+  ok(ancestor_idx and checkout_idx and ancestor_idx < checkout_idx, 'stale: ff-ability is decided before the worktree is mutated')
+
+  local merge_idx = git_call('merge')
+  ok(merge_idx ~= nil, 'stale: the branch is fast-forwarded to the PR head')
+  if merge_idx then
+    ok(
+      vim.deep_equal(calls[merge_idx].cmd, { 'git', '-c', 'submodule.recurse=false', 'merge', '--ff-only', 'deadbeef' }),
+      'stale: ff-only merge argv (never a merge commit, never a force-move)',
+      vim.inspect(calls[merge_idx].cmd)
+    )
+    ok(checkout_idx and checkout_idx < merge_idx, 'stale: checked out before merging')
+  end
+  ok(error_msg() == nil, 'stale: no error', tostring(error_msg()))
+  ok(#cmd_calls() == 1, 'stale: the review opens on the updated branch', #cmd_calls())
+  ok(state.get() and state.get().id == 71, 'stale: active-PR state set')
+end
+
+-- (c) Genuinely diverged (the branch tip is not an ancestor of the PR head, so --ff-only
+-- would refuse): abort fail-loud AND leave the worktree alone -- the verdict is taken before
+-- any checkout, so the user is never stranded on the stale branch.
+do
+  state.set({ id = 'previous-pr', repositoryId = 'previous-repo', project = 'previous' })
+  reset({ verify_result = { code = 0, stdout = 'cafebabe\n', stderr = '' }, is_ancestor_result = { code = 1, stdout = '', stderr = '' } })
+  review.open(72)
+
+  ok(git_call('checkout') == nil, 'diverged: the worktree is never switched onto the stale branch')
+  ok(git_call('merge') == nil, 'diverged: nothing is merged')
+  ok(#cmd_calls() == 0, 'diverged: DiffviewOpen never called')
+  local msg = error_msg()
+  ok(msg ~= nil, 'diverged: notifies at ERROR')
+  if msg then
+    ok(msg:find('pr-branch', 1, true) ~= nil, 'diverged: the ERROR names the branch', msg)
+    ok(msg:find('cafebabe', 1, true) ~= nil, 'diverged: the ERROR names the local tip', msg)
+    ok(msg:find('deadbeef', 1, true) ~= nil, 'diverged: the ERROR names the PR head', msg)
+  end
+  ok(state.get() and state.get().id == 'previous-pr', 'diverged: active-PR state left untouched', vim.inspect(state.get()))
+end
+
 -- A show_pr failure aborts: no fetch, no checkout, no diff, an ERROR notify. show_pr is now
 -- the FIRST call of the flow (the checkout needs its sourceRefName), so nothing at all
 -- follows it and the worktree is never touched.
@@ -353,7 +458,7 @@ do
 
   local fetch_attempts = 0
   for _, c in ipairs(system_calls()) do
-    if c.cmd[1] == 'git' and c.cmd[2] == 'fetch' then
+    if c.cmd[1] == 'git' and git_args(c.cmd)[1] == 'fetch' then
       fetch_attempts = fetch_attempts + 1
     end
   end

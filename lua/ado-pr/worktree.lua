@@ -179,30 +179,58 @@ function M.checkout(source_ref, head, cwd)
 end
 
 -- The plain route's in-place branch checkout, matching what `az repos pr checkout` did:
--- switch to the PR's branch, creating it at the fetched head when it isn't local yet.
+-- switch to the PR's branch, creating it at the fetched head when it isn't local yet, and
+-- bringing an out-of-date local branch up to the PR head (that command ran fetch -> checkout
+-- -> `git pull`, so re-reviewing a branch you already had locally just worked).
 --
--- An existing local branch is never force-moved (`checkout -B`) -- that would silently
--- discard local commits on it. Instead the resulting HEAD is compared against the fetched PR
--- head and a mismatch is reported, so a stale local branch fails loud rather than opening a
--- review of the wrong commits. Returns (true|nil, err|nil).
+-- The branch is never force-moved (`checkout -B`) and never merged non-linearly: the update
+-- is `merge --ff-only`, which refuses to invent a merge commit or discard local commits. Its
+-- verdict is taken UP FRONT via `merge-base --is-ancestor`, before anything is checked out,
+-- so a genuinely diverged branch aborts with the worktree still exactly where it was rather
+-- than stranding the user on the stale branch. Returns (true|nil, err|nil).
 function M.checkout_branch(source_ref, head, cwd)
   local branch = M.branch_name(source_ref)
   if not branch or branch == '' then
     return nil, 'PR payload missing sourceRefName'
   end
+  -- Not via `run`: a missing branch is exit 1 here, an answer rather than a failure. Its
+  -- stdout is the branch's current tip, which is the comparison below for free.
   local exists = vim.system(git_argv({ 'rev-parse', '--verify', '--quiet', 'refs/heads/' .. branch }), { text = true, cwd = cwd }):wait()
-  local args = exists.code == 0 and { 'checkout', branch } or { 'checkout', '-b', branch, head }
-  local ok, err = run('git checkout ' .. branch, args, cwd)
+  if exists.code ~= 0 then
+    local ok, err = run('git checkout -b ' .. branch, { 'checkout', '-b', branch, head }, cwd)
+    if not ok then
+      return nil, err
+    end
+    return true, nil
+  end
+
+  local tip = vim.trim(exists.stdout or '')
+  if tip ~= head then
+    -- Also not via `run`: exit 1 means "not an ancestor", i.e. diverged -- a verdict, not a
+    -- broken command. Anything else really is a git failure.
+    local ancestor = vim.system(git_argv({ 'merge-base', '--is-ancestor', tip, head }), { text = true, cwd = cwd }):wait()
+    if ancestor.code == 1 then
+      return nil,
+        ('local branch %s is at %s and the PR head is %s, which is not a fast-forward -- resolve it manually (rebase, or delete the local branch) before reviewing'):format(
+          branch,
+          tip:sub(1, 8),
+          head:sub(1, 8)
+        )
+    elseif ancestor.code ~= 0 then
+      local detail = (ancestor.stderr and ancestor.stderr ~= '') and vim.trim(ancestor.stderr) or ('exit ' .. ancestor.code)
+      return nil, ('git merge-base --is-ancestor failed: %s'):format(detail)
+    end
+  end
+
+  local ok, err = run('git checkout ' .. branch, { 'checkout', branch }, cwd)
   if not ok then
     return nil, err
   end
-  local resolved, rres = run('git rev-parse HEAD', { 'rev-parse', 'HEAD' }, cwd)
-  if not resolved then
-    return nil, rres
-  end
-  local at = vim.trim(rres.stdout or '')
-  if at ~= head then
-    return nil, ('local branch %s is at %s but the PR head is %s -- update or delete it before reviewing'):format(branch, at:sub(1, 8), head:sub(1, 8))
+  if tip ~= head then
+    local merged, merr = run('git merge --ff-only ' .. head:sub(1, 8), { 'merge', '--ff-only', head }, cwd)
+    if not merged then
+      return nil, merr
+    end
   end
   return true, nil
 end
