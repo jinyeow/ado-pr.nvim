@@ -28,6 +28,14 @@ local defaults = {
     -- thread, wrapping); pick_thread opens a picker over all of them.
     show_thread = '<F6>',
     pick_thread = '<F7>',
+    -- The archaeology tab (issue #69): opens on the diff windows, closes with the same
+    -- key inside the tab it opened -- one key for both halves of that toggle, matching
+    -- `:tabclose`'s own affordance rather than adding a second dedicated close key.
+    open_archaeology = '<F9>',
+    -- `]t`/`[t`-style pair for stepping the archaeology tab's left buffer through
+    -- az.list_iterations(), buffer-local to the archaeology tab only.
+    next_iteration = ']i',
+    prev_iteration = '[i',
   },
 }
 
