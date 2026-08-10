@@ -113,6 +113,35 @@ do
   az.az_argv = real_argv
 end
 
+-- The distinctive per-call inputs (path, commit) must actually reach the argv --
+-- a response-only stub can't distinguish a swapped path/commit or a mistyped
+-- query-param key, since it returns the same fixture regardless of what was sent.
+do
+  local captured_cmd
+  vim.system = function(_cmd, _opts)
+    captured_cmd = _cmd
+    return {
+      wait = function()
+        return { code = 0, stdout = vim.json.encode({ content = 'hello world\n' }), stderr = '' }
+      end,
+    }
+  end
+  local content, err = az.item_content(ctx, '/foo.txt', 'abc123')
+  ok(content and not err, 'item_content: no error on argv-capture case', err)
+  local function has(cmd, elem)
+    for _, v in ipairs(cmd) do
+      if v == elem then
+        return true
+      end
+    end
+    return false
+  end
+  ok(has(captured_cmd, 'path=/foo.txt'), 'item_content: argv includes path query-parameter', vim.inspect(captured_cmd))
+  ok(has(captured_cmd, 'versionDescriptor.version=abc123'), 'item_content: argv includes commit query-parameter', vim.inspect(captured_cmd))
+  ok(has(captured_cmd, 'versionDescriptor.versionType=commit'), 'item_content: argv includes versionType=commit', vim.inspect(captured_cmd))
+  ok(has(captured_cmd, 'includeContent=true'), 'item_content: argv includes includeContent=true', vim.inspect(captured_cmd))
+end
+
 vim.system = real_system
 
 if #failures > 0 then
