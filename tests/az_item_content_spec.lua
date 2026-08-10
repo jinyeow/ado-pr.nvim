@@ -5,10 +5,14 @@
 --
 -- Unlike list_threads/list_iterations, `items` is NOT the `{ count, value = {...} }`
 -- list envelope -- it is a single JSON object with the file body in `.content`
--- (prototypes/spike_read_path.lua's `item-content-at-commit` probe, confirmed live and
--- captured verbatim at prototypes/spike_item-content-at-commit.json). One case below
--- stubs that exact captured fixture rather than a hand-written mock, per the ticket's
--- acceptance criteria.
+-- (prototypes/spike_read_path.lua's `item-content-at-commit` probe, confirmed live
+-- against a real ADO org). The raw capture (prototypes/spike_item-content-at-commit.json)
+-- is gitignored and was never committed -- it is a real customer's org name, repo GUIDs,
+-- and internal file content, so it cannot live in this repo. One case below stubs
+-- prototypes/fixtures_item_content.lua instead: the same envelope shape/keys as that
+-- capture, with every value replaced by an invented placeholder (same pattern as
+-- prototypes/fixtures_threads.lua) -- still a captured-shape fixture, not a
+-- hand-written mock of the envelope, per the ticket's acceptance criteria.
 package.path = './lua/?.lua;./lua/?/init.lua;' .. package.path
 
 local config = require('ado-pr.config')
@@ -44,13 +48,12 @@ end
 
 local ctx = { id = 21121, repositoryId = 'repo-guid', project = 'My Project' }
 
--- Against the captured real response fixture: the file body comes back in `.content`.
+-- Against the captured-shape fixture: the file body comes back in `.content`.
 do
-  local fixture_raw = io.open('./prototypes/spike_item-content-at-commit.json', 'r'):read('*a')
-  local fixture = vim.json.decode(fixture_raw)
+  local fixture = dofile('./prototypes/fixtures_item_content.lua')
   stub_response(fixture)
-  local content, err = az.item_content(ctx, '/Templates/tasks/setup_psresource_feed_task.azure-pipelines.yml', '144fcf35173794b60a1cfb59dd8f783a063a361b')
-  ok(content and not err, 'item_content: no error against captured fixture', err)
+  local content, err = az.item_content(ctx, fixture.path, fixture.commitId)
+  ok(content and not err, 'item_content: no error against captured-shape fixture', err)
   eq(content, fixture.content, 'item_content: returns the fixture .content verbatim')
 end
 
@@ -118,8 +121,8 @@ end
 -- query-param key, since it returns the same fixture regardless of what was sent.
 do
   local captured_cmd
-  vim.system = function(_cmd, _opts)
-    captured_cmd = _cmd
+  vim.system = function(cmd, _opts)
+    captured_cmd = cmd
     return {
       wait = function()
         return { code = 0, stdout = vim.json.encode({ content = 'hello world\n' }), stderr = '' }
