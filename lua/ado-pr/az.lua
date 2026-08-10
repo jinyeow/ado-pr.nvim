@@ -387,4 +387,47 @@ function M.list_iterations(ctx)
   return decode_iterations(az_json_org_scoped(args))
 end
 
+-- Fetch a file's body at an arbitrary commit via the `items` resource -- the original-side
+-- content source for the original-vs-current diff (#10). Deliberately never local git: a
+-- force-pushed branch can make an old iteration's commit unreachable in the local clone
+-- (ADR-0002, docs/adr/0002-read-path-and-original-side-content.md). `items` is NOT the
+-- `{ count, value = {...} }` list envelope decode_threads/decode_iterations unwrap -- it is
+-- a single JSON object with the file body in `.content` (prototypes/spike_read_path.lua's
+-- `item-content-at-commit` probe, captured live at
+-- prototypes/spike_item-content-at-commit.json). No `$format=text`: that returns raw text,
+-- which `az devops invoke` refuses without `--out-file`; `includeContent=true` alone
+-- returns JSON. Returns (content|nil, err|nil).
+function M.item_content(ctx, path, commit)
+  local args = {
+    'devops',
+    'invoke',
+    '--area',
+    'git',
+    '--resource',
+    'items',
+    '--http-method',
+    'GET',
+    '--route-parameters',
+    'project=' .. ctx.project,
+    'repositoryId=' .. ctx.repositoryId,
+    '--query-parameters',
+    'path=' .. path,
+    'versionDescriptor.version=' .. commit,
+    'versionDescriptor.versionType=commit',
+    'includeContent=true',
+    '--api-version',
+    config.get().api_version,
+    '--output',
+    'json',
+  }
+  local decoded, err = az_json_org_scoped(args)
+  if not decoded then
+    return nil, err
+  end
+  if type(decoded) ~= 'table' or type(decoded.content) ~= 'string' then
+    return nil, 'malformed item response: expected an object with a string `content` field, got ' .. vim.inspect(decoded)
+  end
+  return decoded.content, nil
+end
+
 return M
