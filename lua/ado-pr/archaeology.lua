@@ -10,8 +10,8 @@
 -- through here -- a sign is just an extmark at the literal line number.
 --
 -- M.explanation_lines, M.origin_iteration_id, M.tracked_window, M.commit_for_iteration,
--- M.session_steppable and M.step_iteration are pure -- tested directly in
--- tests/archaeology_spec.lua, same split
+-- M.session_steppable, M.step_iteration and M.content_to_lines are pure -- tested directly
+-- in tests/archaeology_spec.lua, same split
 -- threads.lua/anchor.lua use. Everything else is untested adapter code over diffview
 -- internals and Neovim's window/buffer API, matching view.lua/signs.lua's own split --
 -- validated by smoke test against a live PR.
@@ -176,7 +176,7 @@ local sessions = {}
 -- splitting (a CRLF file would otherwise diff against every line of the live LF buffer),
 -- and the single trailing empty element `vim.split` produces for a trailing newline
 -- dropped, matching how Neovim's own :edit populates a buffer.
-local function content_to_lines(content)
+function M.content_to_lines(content)
   content = content:gsub('\r\n', '\n'):gsub('\r', '\n')
   local lines = vim.split(content, '\n')
   if #lines > 0 and lines[#lines] == '' then
@@ -319,7 +319,7 @@ function M.step(tab, delta)
     vim.notify('ado-pr: could not fetch file content at iteration ' .. tostring(next_id) .. ': ' .. (ferr or 'unknown error'), vim.log.levels.ERROR)
     return
   end
-  set_buf_lines(s.left_buf, content_to_lines(content))
+  set_buf_lines(s.left_buf, M.content_to_lines(content))
   clear_sign(s.left_buf)
   if next_id == s.origin_iteration then
     place_sign(s.left_buf, s.origin.line_start, s.origin.line_end, s.kind)
@@ -499,7 +499,7 @@ function M.open(thread, current_range, ctx, diff_state)
     current_range = signable and current_range or nil,
     current_lines = current_lines,
     current_filetype = current_filetype,
-    left_lines = content_to_lines(content),
+    left_lines = M.content_to_lines(content),
   })
 end
 

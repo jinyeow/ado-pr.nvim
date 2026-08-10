@@ -166,6 +166,30 @@ do
   eq(archaeology.step_iteration(iterations, 99, -1), 3, "step_iteration: steps in from above the list's highest known id")
 end
 
+-- ---------------------------------------------------------------------------
+-- M.content_to_lines -- az.item_content's body normalised to buffer lines
+-- ---------------------------------------------------------------------------
+
+do
+  eq(archaeology.content_to_lines('a\r\nb\r\nc'), { 'a', 'b', 'c' }, 'content_to_lines: collapses CRLF to LF')
+end
+
+do
+  eq(archaeology.content_to_lines('a\rb\rc'), { 'a', 'b', 'c' }, 'content_to_lines: collapses lone CR to LF')
+end
+
+do
+  eq(archaeology.content_to_lines('a\nb\n'), { 'a', 'b' }, 'content_to_lines: drops the trailing empty line from a trailing newline')
+end
+
+do
+  eq(archaeology.content_to_lines('a\nb'), { 'a', 'b' }, 'content_to_lines: keeps the last line when there is no trailing newline')
+end
+
+do
+  eq(archaeology.content_to_lines(''), {}, 'content_to_lines: empty content yields no lines')
+end
+
 if #failures > 0 then
   io.stderr:write(('FAIL %d/%d\n'):format(#failures, count))
   for _, f in ipairs(failures) do
