@@ -160,7 +160,8 @@ end
 
 -- Resolve --organization and run az_json(args ++ org_args) -- the "resolve org, bail on
 -- failure, append, invoke" shape every `az devops invoke` call below needs (post_thread,
--- list_threads, list_threads_tracked, list_iterations), collapsed to one call site each.
+-- list_threads, list_threads_tracked, list_iterations), plus show_pr, collapsed to one call
+-- site each.
 local function az_json_org_scoped(args)
   local org, err = org_args()
   if not org then
@@ -186,26 +187,25 @@ function M.list_prs()
   return az_json(args)
 end
 
--- Show one PR by id.
+-- Show one PR by id. `az repos pr show` does not accept `--project` (a PR id is unique per
+-- organization, not per project -- confirmed against `az repos pr show --help`), so this
+-- takes org_args, not the full scope_args -- same reasoning `az_json_org_scoped` already
+-- documents for `az devops invoke`.
 function M.show_pr(id)
   local args = { 'repos', 'pr', 'show', '--id', tostring(id), '--output', 'json' }
-  local scope, serr = scope_args()
-  if not scope then
-    return nil, serr
-  end
-  vim.list_extend(args, scope)
-  return az_json(args)
+  return az_json_org_scoped(args)
 end
 
--- Set the caller's vote.
+-- Set the caller's vote. `az repos pr set-vote` does not accept `--project` either (same
+-- id-is-org-scoped reasoning as M.show_pr above).
 -- vote: 'approve'|'approve-with-suggestions'|'wait-for-author'|'reject'|'reset'
 function M.set_vote(id, vote)
   local args = { 'repos', 'pr', 'set-vote', '--id', tostring(id), '--vote', vote }
-  local scope, serr = scope_args()
-  if not scope then
-    return false, serr
+  local org, oerr = org_args()
+  if not org then
+    return false, oerr
   end
-  vim.list_extend(args, scope)
+  vim.list_extend(args, org)
   local cmd, cerr = az_cmdline(args)
   if not cmd then
     return false, cerr
