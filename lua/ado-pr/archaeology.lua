@@ -9,8 +9,9 @@
 -- rather than a diff-rendered view, so signs.lua's hunk-aware placement has nothing to map
 -- through here -- a sign is just an extmark at the literal line number.
 --
--- M.explanation_lines, M.origin_iteration_id, M.tracked_window, M.commit_for_iteration and
--- M.step_iteration are pure -- tested directly in tests/archaeology_spec.lua, same split
+-- M.explanation_lines, M.origin_iteration_id, M.tracked_window, M.commit_for_iteration,
+-- M.session_steppable and M.step_iteration are pure -- tested directly in
+-- tests/archaeology_spec.lua, same split
 -- threads.lua/anchor.lua use. Everything else is untested adapter code over diffview
 -- internals and Neovim's window/buffer API, matching view.lua/signs.lua's own split --
 -- validated by smoke test against a live PR.
@@ -102,6 +103,16 @@ function M.commit_for_iteration(iterations, id)
     return nil, 'iteration ' .. tostring(id) .. ' has no sourceRefCommit'
   end
   return commit
+end
+
+-- Whether it is safe for M.step to write into the left buffer/window -- extracted so the
+-- guard is unit-testable (tests/archaeology_spec.lua) without live Neovim handles. A
+-- split-only close (one of the tab's two windows closes without the tab itself closing,
+-- see register_tab_close's WinClosed handling below) can wipe the left buffer
+-- (bufhidden=wipe) or close the left window while the session table itself still lingers
+-- in the brief window before that teardown runs.
+function M.session_steppable(buf_valid, win_valid)
+  return buf_valid and win_valid
 end
 
 -- `[i`/`]i`: the iteration id `delta` steps away from `current_id` in the full iteration
@@ -220,10 +231,25 @@ local function winbar_text(thread, iteration_id)
   return ('ado-pr archaeology — thread #%d [%s]%s'):format(thread.id, thread.status, suffix)
 end
 
+-- Shared by both TabClosed and WinClosed below: clear this session's state and restore
+-- focus to the review tab it was opened from.
+local function teardown_session(tab, origin_tab, group)
+  sessions[tab] = nil
+  if vim.api.nvim_tabpage_is_valid(origin_tab) then
+    vim.api.nvim_set_current_tabpage(origin_tab)
+  end
+  pcall(vim.api.nvim_del_augroup_by_id, group)
+end
+
 -- Torn down together with the tab: closing (the same key, or a bare `:tabclose`) is one
 -- code path, not two -- both go through Neovim actually closing the tabpage, which this
 -- autocmd observes. Restores the review tab exactly as it was: nothing in this module ever
 -- touches its windows, so there is nothing to restore beyond switching focus back to it.
+--
+-- A diff tab has two windows (left_win/right_win) that can close independently of the tab
+-- itself (e.g. `:close` on just one split) -- the WinClosed autocmd below catches that case
+-- and tears the session down the same way, since a lone surviving split has no session left
+-- to usefully operate on (its buffer/window pairing with the other side is gone).
 local function register_tab_close(tab, origin_tab)
   local group = vim.api.nvim_create_augroup('AdoPrArchaeologyClose' .. tostring(tab), { clear = true })
   vim.api.nvim_create_autocmd('TabClosed', {
@@ -232,11 +258,24 @@ local function register_tab_close(tab, origin_tab)
       if vim.api.nvim_tabpage_is_valid(tab) then
         return -- a different tab closed, not this session's
       end
-      sessions[tab] = nil
-      if vim.api.nvim_tabpage_is_valid(origin_tab) then
-        vim.api.nvim_set_current_tabpage(origin_tab)
+      teardown_session(tab, origin_tab, group)
+    end),
+  })
+  vim.api.nvim_create_autocmd('WinClosed', {
+    group = group,
+    callback = vim.schedule_wrap(function(args)
+      if not vim.api.nvim_tabpage_is_valid(tab) then
+        return -- the whole tab is closing too; the TabClosed handler above tears this down
       end
-      pcall(vim.api.nvim_del_augroup_by_id, group)
+      local s = sessions[tab]
+      if not s then
+        return
+      end
+      local closed_win = tonumber(args.match)
+      if closed_win ~= s.left_win and closed_win ~= s.right_win then
+        return -- some other window in this tab, not one of this session's own
+      end
+      teardown_session(tab, origin_tab, group)
     end),
   })
 end
@@ -260,6 +299,10 @@ function M.step(tab, delta)
   tab = tab or vim.api.nvim_get_current_tabpage()
   local s = sessions[tab]
   if not (s and s.iterations) then
+    return
+  end
+  if not M.session_steppable(vim.api.nvim_buf_is_valid(s.left_buf), vim.api.nvim_win_is_valid(s.left_win)) then
+    vim.notify('ado-pr: archaeology session no longer has a valid buffer/window to step', vim.log.levels.WARN)
     return
   end
   local next_id = M.step_iteration(s.iterations, s.current_iteration, delta)
@@ -382,6 +425,7 @@ local function open_diff_tab(origin_tab, spec)
     kind = spec.kind,
     left_buf = left_buf,
     left_win = left_win,
+    right_win = right_win,
     origin_iteration = spec.origin_iteration,
     current_iteration = spec.origin_iteration,
   }

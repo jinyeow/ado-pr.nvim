@@ -112,6 +112,26 @@ do
 end
 
 -- ---------------------------------------------------------------------------
+-- M.session_steppable -- whether M.step may safely write into the left buffer/window
+-- ---------------------------------------------------------------------------
+
+do
+  eq(archaeology.session_steppable(true, true), true, 'session_steppable: safe when both buffer and window are valid')
+end
+
+do
+  eq(archaeology.session_steppable(false, true), false, 'session_steppable: unsafe when the left buffer was wiped')
+end
+
+do
+  eq(archaeology.session_steppable(true, false), false, 'session_steppable: unsafe when the left window was closed')
+end
+
+do
+  eq(archaeology.session_steppable(false, false), false, 'session_steppable: unsafe when both are gone')
+end
+
+-- ---------------------------------------------------------------------------
 -- M.step_iteration -- clamped stepping through the full iteration list
 -- ---------------------------------------------------------------------------
 
