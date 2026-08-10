@@ -336,20 +336,24 @@ function M.step(tab, delta)
   s.current_iteration = next_id
 end
 
-local function setup_close_keymaps(tab, bufs, steppable)
+local function setup_close_keymaps(tab, bufs)
   local keymaps = config.get().keymaps
   for _, buf in ipairs(bufs) do
     vim.keymap.set('n', keymaps.open_archaeology, function()
       M.close(tab)
     end, { buffer = buf, desc = 'ado-pr: close archaeology view' })
-    if steppable then
-      vim.keymap.set('n', keymaps.next_iteration, function()
-        M.step(tab, 1)
-      end, { buffer = buf, desc = 'ado-pr: archaeology -- next iteration' })
-      vim.keymap.set('n', keymaps.prev_iteration, function()
-        M.step(tab, -1)
-      end, { buffer = buf, desc = 'ado-pr: archaeology -- previous iteration' })
-    end
+  end
+end
+
+local function setup_iteration_keymaps(tab, bufs)
+  local keymaps = config.get().keymaps
+  for _, buf in ipairs(bufs) do
+    vim.keymap.set('n', keymaps.next_iteration, function()
+      M.step(tab, 1)
+    end, { buffer = buf, desc = 'ado-pr: archaeology -- next iteration' })
+    vim.keymap.set('n', keymaps.prev_iteration, function()
+      M.step(tab, -1)
+    end, { buffer = buf, desc = 'ado-pr: archaeology -- previous iteration' })
   end
 end
 
@@ -363,7 +367,7 @@ local function open_explanation_tab(origin_tab, thread)
   vim.wo[win].winbar = winbar_text(thread, nil)
 
   sessions[tab] = { origin_tab = origin_tab, thread = thread }
-  setup_close_keymaps(tab, { buf }, false)
+  setup_close_keymaps(tab, { buf })
   register_tab_close(tab, origin_tab)
 end
 
@@ -429,7 +433,8 @@ local function open_diff_tab(origin_tab, spec)
     origin_iteration = spec.origin_iteration,
     current_iteration = spec.origin_iteration,
   }
-  setup_close_keymaps(tab, { left_buf, right_buf }, true)
+  setup_close_keymaps(tab, { left_buf, right_buf })
+  setup_iteration_keymaps(tab, { left_buf, right_buf })
   register_tab_close(tab, origin_tab)
 end
 
