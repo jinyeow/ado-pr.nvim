@@ -41,15 +41,16 @@ function M.explanation_lines(thread)
   }
 end
 
--- The iteration a tracked thread's trackingCriteria was computed against
--- (ADR-0002's spike: querying $iteration=2&$baseIteration=1 reports
--- firstComparingIteration = 1 on every tracked thread in the response) -- the iteration
--- whose commit the original-side content must be fetched at. nil when the thread carries
--- no trackingCriteria at all.
+-- The iteration a tracked thread was originally created at -- NOT trackingCriteria (that
+-- object's firstComparingIteration is relative to the CURRENTLY QUERIED window, not thread
+-- creation). iterationContext (type CommentIterationContext) is the object ADO stamps at
+-- creation time, and its firstComparingIteration is the iteration whose commit the
+-- original-side content must be fetched at. nil when the thread carries no iteration
+-- context at all.
 function M.origin_iteration_id(thread)
   local prtc = thread.pullRequestThreadContext
-  local tk = prtc and prtc.trackingCriteria
-  return tk and tk.firstComparingIteration
+  local ic = prtc and prtc.iterationContext
+  return ic and ic.firstComparingIteration
 end
 
 -- Which { iteration, base_iteration } window to re-fetch this thread's tracked data

@@ -33,16 +33,16 @@ do
 end
 
 -- ---------------------------------------------------------------------------
--- M.origin_iteration_id -- reads trackingCriteria.firstComparingIteration
+-- M.origin_iteration_id -- reads iterationContext.firstComparingIteration
 -- ---------------------------------------------------------------------------
 
 do
   local thread = {
     pullRequestThreadContext = {
-      trackingCriteria = { firstComparingIteration = 1, origFilePath = '/foo.txt' },
+      iterationContext = { firstComparingIteration = 1, secondComparingIteration = 2 },
     },
   }
-  eq(archaeology.origin_iteration_id(thread), 1, 'origin_iteration_id: reads firstComparingIteration')
+  eq(archaeology.origin_iteration_id(thread), 1, 'origin_iteration_id: reads iterationContext.firstComparingIteration')
 end
 
 do
