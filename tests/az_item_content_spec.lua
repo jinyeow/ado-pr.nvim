@@ -1,0 +1,126 @@
+-- Tests for ado-pr.az.item_content -- fetches a file's body at an arbitrary commit via
+-- the `items` REST resource (issue #68). This is the original-side content source for
+-- the original-vs-current diff (issue #10): ADR-0002 forbids local git here outright,
+-- because a force-pushed branch can make an old iteration's commit unreachable locally.
+--
+-- Unlike list_threads/list_iterations, `items` is NOT the `{ count, value = {...} }`
+-- list envelope -- it is a single JSON object with the file body in `.content`
+-- (prototypes/spike_read_path.lua's `item-content-at-commit` probe, confirmed live and
+-- captured verbatim at prototypes/spike_item-content-at-commit.json). One case below
+-- stubs that exact captured fixture rather than a hand-written mock, per the ticket's
+-- acceptance criteria.
+package.path = './lua/?.lua;./lua/?/init.lua;' .. package.path
+
+local config = require('ado-pr.config')
+local az = require('ado-pr.az')
+
+config.setup({ organization = 'https://dev.azure.com/Org', api_version = '7.1' })
+
+local failures, count = {}, 0
+local function ok(cond, name, detail)
+  count = count + 1
+  if not cond then
+    table.insert(failures, name .. (detail and ('  (' .. detail .. ')') or ''))
+  end
+end
+local function eq(a, b, name)
+  ok(vim.deep_equal(a, b), name, vim.inspect(a) .. ' ~= ' .. vim.inspect(b))
+end
+
+local real_system = vim.system
+local function stub_response(body_json)
+  vim.system = function(_cmd, _opts)
+    return {
+      wait = function()
+        return {
+          code = 0,
+          stdout = 'Please wait a couple of seconds while we fetch all required information.\n' .. vim.json.encode(body_json),
+          stderr = '',
+        }
+      end,
+    }
+  end
+end
+
+local ctx = { id = 21121, repositoryId = 'repo-guid', project = 'My Project' }
+
+-- Against the captured real response fixture: the file body comes back in `.content`.
+do
+  local fixture_raw = io.open('./prototypes/spike_item-content-at-commit.json', 'r'):read('*a')
+  local fixture = vim.json.decode(fixture_raw)
+  stub_response(fixture)
+  local content, err = az.item_content(ctx, '/Templates/tasks/setup_psresource_feed_task.azure-pipelines.yml', '144fcf35173794b60a1cfb59dd8f783a063a361b')
+  ok(content and not err, 'item_content: no error against captured fixture', err)
+  eq(content, fixture.content, 'item_content: returns the fixture .content verbatim')
+end
+
+-- A minimal, hand-written response also decodes -- confirms the shape isn't fixture-specific.
+do
+  stub_response({ content = 'hello world\n', path = '/foo.txt' })
+  local content, err = az.item_content(ctx, '/foo.txt', 'abc123')
+  ok(content and not err, 'item_content: no error on minimal response', err)
+  eq(content, 'hello world\n', 'item_content: decoded content field')
+end
+
+-- az failure propagates as (nil, err), same convention as every other az.lua function.
+do
+  vim.system = function(_cmd, _opts)
+    return {
+      wait = function()
+        return { code = 1, stdout = '', stderr = 'boom' }
+      end,
+    }
+  end
+  local content, err = az.item_content(ctx, '/foo.txt', 'abc123')
+  ok(content == nil and err == 'boom', 'item_content: az failure propagates', tostring(err))
+end
+
+-- Malformed response: missing `content` field entirely must raise, not silently return "".
+do
+  stub_response({ path = '/foo.txt' })
+  local content, err = az.item_content(ctx, '/foo.txt', 'abc123')
+  ok(content == nil and err ~= nil, 'item_content: missing content field errors', tostring(err))
+end
+
+-- A `content` field that is not a string (e.g. a table) must also raise, not be returned
+-- as-is -- callers expect a string body.
+do
+  stub_response({ content = { 'not', 'a', 'string' }, path = '/foo.txt' })
+  local content, err = az.item_content(ctx, '/foo.txt', 'abc123')
+  ok(content == nil and err ~= nil, 'item_content: non-string content field errors', tostring(err))
+end
+
+-- Goes through the same cmd.exe metacharacter guard as every other az.lua call: an
+-- attacker-controlled path containing a metacharacter must be rejected, never sent to
+-- `vim.system`. az_cmdline only routes through the guard on Windows spawn prefixes, so
+-- force that branch for the duration of this case (same technique the guard's own test
+-- suite would need; M.az_argv is exported and read back through M for exactly this).
+do
+  local real_argv = az.az_argv
+  az.az_argv = { 'cmd.exe', '/d', '/c', 'az.cmd' }
+  local called = false
+  vim.system = function(_cmd, _opts)
+    called = true
+    return {
+      wait = function()
+        return { code = 0, stdout = '{}', stderr = '' }
+      end,
+    }
+  end
+  local content, err = az.item_content(ctx, '/foo & calc.exe', 'abc123')
+  ok(content == nil and err ~= nil, 'item_content: metacharacter path rejected', tostring(err))
+  ok(not called, 'item_content: rejected argv never reaches vim.system')
+  az.az_argv = real_argv
+end
+
+vim.system = real_system
+
+if #failures > 0 then
+  io.stderr:write(('FAIL %d/%d\n'):format(#failures, count))
+  for _, f in ipairs(failures) do
+    io.stderr:write('  - ' .. f .. '\n')
+  end
+  os.exit(1)
+end
+io.write(('ok  %d assertions\n'):format(count))
+os.exit(0)
