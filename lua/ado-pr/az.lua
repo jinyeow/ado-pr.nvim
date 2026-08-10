@@ -160,7 +160,8 @@ end
 
 -- Resolve --organization and run az_json(args ++ org_args) -- the "resolve org, bail on
 -- failure, append, invoke" shape every `az devops invoke` call below needs (post_thread,
--- list_threads, list_threads_tracked, list_iterations), collapsed to one call site each.
+-- list_threads, list_threads_tracked, list_iterations), plus show_pr, collapsed to one call
+-- site each.
 local function az_json_org_scoped(args)
   local org, err = org_args()
   if not org then
@@ -192,12 +193,7 @@ end
 -- documents for `az devops invoke`.
 function M.show_pr(id)
   local args = { 'repos', 'pr', 'show', '--id', tostring(id), '--output', 'json' }
-  local org, oerr = org_args()
-  if not org then
-    return nil, oerr
-  end
-  vim.list_extend(args, org)
-  return az_json(args)
+  return az_json_org_scoped(args)
 end
 
 -- Set the caller's vote. `az repos pr set-vote` does not accept `--project` either (same
