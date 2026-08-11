@@ -495,6 +495,10 @@ function M.open(thread, current_range, ctx, diff_state)
   local current_filetype = vim.bo[current_win.bufnr].filetype
 
   local origin_iteration = M.origin_iteration_id(matched)
+  if not origin_iteration then
+    open_explanation_tab(origin_tab, thread)
+    return
+  end
   local commit, cerr = M.commit_for_iteration(iterations, origin_iteration)
   if not commit then
     vim.notify("ado-pr: could not resolve the original iteration's commit: " .. (cerr or 'unknown error'), vim.log.levels.ERROR)

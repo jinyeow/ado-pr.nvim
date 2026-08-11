@@ -296,6 +296,64 @@ do
   az.list_iterations, az.list_threads_tracked, az.item_content = real_list_iterations, real_list_threads_tracked, real_item_content
 end
 
+-- ---------------------------------------------------------------------------
+-- M.open -- a thread with trackingCriteria (so it clears M.open's early-return gate)
+-- but no iterationContext must still fall back to the explanation tab, not error --
+-- origin_iteration_id returns nil independently of trackingCriteria, and
+-- commit_for_iteration(iterations, nil) would otherwise produce the literal message
+-- "no iteration nil in this PR" as an ERROR notification.
+-- ---------------------------------------------------------------------------
+
+do
+  local origin_tab = vim.api.nvim_get_current_tabpage()
+
+  az.list_iterations = function()
+    return { { id = 1, sourceRefCommit = { commitId = 'c1' } } }
+  end
+  az.list_threads_tracked = function()
+    return {
+      {
+        id = 777,
+        status = 'active',
+        pullRequestThreadContext = {
+          -- trackingCriteria present (so M.open's early explanation-tab return does not
+          -- fire), but no iterationContext at all -- origin_iteration_id(matched) is nil.
+          trackingCriteria = { origFilePath = '/f.lua', origRightFileStart = { line = 1 }, origRightFileEnd = { line = 1 } },
+        },
+      },
+    }
+  end
+  az.item_content = function()
+    return 'original line 1\noriginal line 2'
+  end
+
+  local current_buf = vim.api.nvim_create_buf(false, true)
+  vim.api.nvim_buf_set_lines(current_buf, 0, -1, false, { 'current line 1', 'current line 2' })
+  local diff_state = { windows = { b = { bufnr = current_buf } } }
+
+  stub_notify()
+  archaeology.open({ id = 777, status = 'active' }, { side = 'right', line_start = 1, line_end = 1 }, {}, diff_state)
+  restore_notify()
+
+  local has_error = false
+  for _, n in ipairs(notifications) do
+    if n.level == vim.log.levels.ERROR then
+      has_error = true
+    end
+  end
+  ok(not has_error, 'open: no iterationContext but trackingCriteria present falls back gracefully, no ERROR notification', vim.inspect(notifications))
+
+  local tab = vim.api.nvim_get_current_tabpage()
+  ok(tab ~= origin_tab, 'open: a new tab opened (explanation fallback) rather than staying put')
+  if tab ~= origin_tab then
+    vim.api.nvim_set_current_tabpage(tab)
+    vim.cmd('tabclose')
+    vim.wait(20)
+  end
+
+  az.list_iterations, az.list_threads_tracked, az.item_content = real_list_iterations, real_list_threads_tracked, real_item_content
+end
+
 if #failures > 0 then
   io.stderr:write(('FAIL %d/%d\n'):format(#failures, count))
   for _, f in ipairs(failures) do
