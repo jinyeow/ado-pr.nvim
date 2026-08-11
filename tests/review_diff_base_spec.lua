@@ -79,7 +79,7 @@ local iterations = {
 
 local calls, post_calls
 local checkout_result, show_result, fetch_result, revparse_result, threads_result
-local override_fetch_result
+local override_fetch_result, post_result
 
 -- The git argv with any leading `-c <option>` pairs dropped, so the dispatch and the
 -- assertions below see the subcommand token whether the caller is worktree.lua (which
@@ -176,7 +176,7 @@ local function stub_system()
       table.insert(post_calls, { cmd = cmd })
       return {
         wait = function()
-          return { code = 0, stdout = vim.json.encode({ id = 999 }), stderr = '' }
+          return post_result
         end,
       }
     elseif vim.tbl_contains(cmd, 'pullRequestThreads') then
@@ -247,6 +247,7 @@ local function reset()
   revparse_result = { code = 0, stdout = 'deadbeef\n', stderr = '' }
   threads_result = { code = 0, stdout = vim.json.encode({ count = 0, value = {} }), stderr = '' }
   override_fetch_result = { code = 0, stdout = '', stderr = '' }
+  post_result = { code = 0, stdout = vim.json.encode({ id = 999 }), stderr = '' }
   cmd_error_on = nil
 end
 
@@ -827,6 +828,108 @@ do
 
   eq(current_call_args, { n = 1, { line_start = 10, line_end = 15 } }, 'comment pass-through: range forwarded to anchor.current unchanged')
   ok(#post_calls == 1, 'comment pass-through: thread posted', #post_calls)
+end
+
+-- A posted comment must refresh signs/resolved_threads immediately (issue #78) -- every
+-- other diff-scope-mutating flow in this file goes through wire_threads after changing
+-- state; M.comment was the one write path that skipped it.
+do
+  reset()
+  open_pr()
+  notifications, post_calls = {}, {}
+  signs_calls, set_threads_calls = {}, {}
+  -- Arm the follow-up GET with the posted thread itself (id 999, matching post_result's
+  -- stub response) so the assertions below prove the posted thread's data actually reached
+  -- set_threads_calls, not just that some refresh call happened.
+  threads_result = {
+    code = 0,
+    stdout = vim.json.encode({
+      count = 1,
+      value = {
+        {
+          id = 999,
+          status = 'active',
+          threadContext = { filePath = '/src/foo.lua', rightFileStart = { line = 9, offset = 1 } },
+          comments = { { author = 'A', publishedDate = '2026-01-01', commentType = 'text', content = 'ship it' } },
+        },
+      },
+    }),
+    stderr = '',
+  }
+
+  review.comment('ship it')
+
+  ok(#post_calls == 1, 'comment success: thread posted', #post_calls)
+  ok(#signs_calls > 0, 'comment success: signs refreshed', vim.inspect(signs_calls))
+  ok(#set_threads_calls > 0, 'comment success: resolved_threads refreshed', vim.inspect(set_threads_calls))
+  local posted = set_threads_calls[1] and set_threads_calls[1].list and set_threads_calls[1].list[1]
+  ok(posted and posted.id == 999, 'comment success: the posted thread (id 999) reached resolved_threads', vim.inspect(set_threads_calls))
+end
+
+do
+  reset()
+  open_pr()
+  notifications, post_calls = {}, {}
+  signs_calls, set_threads_calls = {}, {}
+  post_result = { code = 1, stdout = '', stderr = 'post failed' }
+
+  review.comment('ship it')
+
+  ok(#post_calls == 1, 'comment failure: post attempted', #post_calls)
+  ok(has_level(vim.log.levels.ERROR), 'comment failure: notifies ERROR', vim.inspect(notifications))
+  ok(#signs_calls == 0, 'comment failure: signs not refreshed', vim.inspect(signs_calls))
+  ok(#set_threads_calls == 0, 'comment failure: resolved_threads not refreshed', vim.inspect(set_threads_calls))
+end
+
+-- A comment can post successfully, but the thread-list re-fetch that follows it can still
+-- fail on its own (flaky GET right after a POST that just proved the network was up) -- that
+-- must NOT wipe the existing signs/resolved_threads by wiring an empty list over them (f03).
+-- The other three wire_threads call sites (M.open/select_iteration/reset_window) legitimately
+-- rebuild the view from scratch on such a failure; this call site must leave it alone instead.
+do
+  reset()
+  open_pr()
+  notifications, post_calls = {}, {}
+  signs_calls, set_threads_calls = {}, {}
+  threads_result = { code = 1, stdout = '', stderr = 'no route to host' }
+
+  review.comment('ship it')
+
+  ok(#post_calls == 1, 'comment success, threads refetch fails: post attempted', #post_calls)
+  ok(#signs_calls == 0, 'comment success, threads refetch fails: signs not touched', vim.inspect(signs_calls))
+  ok(#set_threads_calls == 0, 'comment success, threads refetch fails: resolved_threads not touched', vim.inspect(set_threads_calls))
+  ok(has_level(vim.log.levels.WARN), 'comment success, threads refetch fails: notifies WARN', vim.inspect(notifications))
+end
+
+-- A comment prompted via vim.ui.input can have its callback fire after the user switches to a
+-- different PR (state.set() replaces the whole context table wholesale). The ctx captured at
+-- M.comment's entry is stale by then and must not be used to post or refresh -- same
+-- opened_for_id guard pattern as M.browse_iterations (issue #f01).
+do
+  reset()
+  open_pr()
+  notifications, post_calls = {}, {}
+  signs_calls, set_threads_calls = {}, {}
+  anchor_side = 'right'
+
+  local real_ui_input = vim.ui.input
+  local captured_post
+  vim.ui.input = function(_, on_confirm)
+    captured_post = on_confirm
+  end
+
+  review.comment()
+  ok(captured_post ~= nil, 'precondition: vim.ui.input prompted')
+
+  -- Simulate a PR switch happening while the prompt is still open.
+  state.set({ id = 'other-pr', repositoryId = 'other-repo', project = 'other' })
+  captured_post('late comment')
+  vim.ui.input = real_ui_input
+
+  ok(#post_calls == 0, 'comment race: stale PR switch -- thread not posted')
+  ok(#signs_calls == 0, 'comment race: stale PR switch -- signs not refreshed')
+  ok(#set_threads_calls == 0, 'comment race: stale PR switch -- resolved_threads not refreshed')
+  ok(has_level(vim.log.levels.WARN), 'comment race: stale PR switch -- notifies WARN', vim.inspect(notifications))
 end
 
 vim.system = real_system

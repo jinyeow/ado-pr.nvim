@@ -52,12 +52,13 @@ local function set_diff(diff)
 end
 
 -- Fetch the renderable thread list for `window` (nil for the plain list, `{ iteration,
--- base_iteration }` for a tracked fetch), resolve it, and re-wire signs against it. Shared
--- by M.open, M.select_iteration and M.reset_window so "signs re-placed", "stale signs
--- cleared" (resolved_threads.set_threads always replaces the collection with a fresh
--- table -- see resolved_threads.lua) and "follower pane follows" all come from the one
--- code path rather than three ad-hoc ones.
-local function wire_threads(ctx, window)
+-- base_iteration }` for a tracked fetch). WARNs and returns an empty list on a fetch error
+-- rather than raising -- callers decide whether an empty list is safe to apply. Returns
+-- (list, fetched) where `fetched` is whether the GET itself succeeded, so M.comment's
+-- post() -- the one call site where a flaky GET must not wipe an already-populated view --
+-- can skip applying the result on failure (f03) without wire_threads/apply_threads taking a
+-- "preserve on failure" flag.
+local function fetch_threads(ctx, window)
   local list, terr
   if window then
     list, terr = az.list_threads_tracked(ctx, window.iteration, window.base_iteration)
@@ -66,11 +67,29 @@ local function wire_threads(ctx, window)
   end
   if not list then
     vim.notify('ado-pr: could not load PR comment threads: ' .. (terr or 'unknown error'), vim.log.levels.WARN)
-    list = {}
+    return {}, false
   end
+  return list, true
+end
+
+-- Resolve `list` and re-wire signs against it. resolved_threads.set_threads always replaces
+-- the whole collection with a fresh table (resolved_threads.lua), so applying an empty list
+-- here means "clear the view" -- callers that must not clear an already-populated view on a
+-- failed fetch (M.comment) call fetch_threads directly instead and skip this on failure.
+local function apply_threads(list, window)
   resolved_threads.set_threads(list, window)
   signs.attach()
   signs.refresh()
+end
+
+-- Fetch and apply in one step. Shared by M.open, M.select_iteration and M.reset_window so
+-- "signs re-placed", "stale signs cleared" and "follower pane follows" all come from the one
+-- code path rather than three ad-hoc ones. Fails open on a fetch error (empty list wired in)
+-- rather than aborting: for these three call sites the view is being (re)built from scratch
+-- regardless, so an empty list is the correct "we don't know what's here yet" state.
+local function wire_threads(ctx, window)
+  local list = fetch_threads(ctx, window)
+  apply_threads(list, window)
 end
 
 -- Verify `sha` exists in the local object store before diffing against it, attempting an
@@ -578,15 +597,36 @@ function M.comment(text, range)
     )
     return
   end
+  -- Captured now, not read again from state.get() inside post() below -- if the user opens
+  -- a different PR while vim.ui.input's prompt is still open, post() must detect that its
+  -- captured ctx is for a PR that's no longer active, rather than posting to the stale PR and
+  -- overwriting the currently-displayed PR's thread signs (see M.browse_iterations' own
+  -- opened_for_id guard for the same pattern).
+  local opened_for_id = ctx.id
   local function post(content)
     if not content or content == '' then
       return
     end
-    local thread_id, perr = az.post_thread(ctx, a, content)
+    local now = state.get()
+    if not (now and now.id == opened_for_id) then
+      vim.notify('ado-pr: active PR changed before the comment was submitted -- not posted', vim.log.levels.WARN)
+      return
+    end
+    local thread_id, perr = az.post_thread(now, a, content)
     vim.notify(
-      thread_id and ('ado-pr: thread posted on !' .. ctx.id) or ('ado-pr: ' .. (perr or 'post failed')),
+      thread_id and ('ado-pr: thread posted on !' .. now.id) or ('ado-pr: ' .. (perr or 'post failed')),
       thread_id and vim.log.levels.INFO or vim.log.levels.ERROR
     )
+    if thread_id then
+      -- A flaky GET right after a POST that just proved the network was up must not wipe the
+      -- existing signs/resolved_threads -- unlike M.open/select_iteration/reset_window, this
+      -- view isn't being rebuilt from scratch, so on failure it's left alone (WARN already
+      -- fired by fetch_threads) instead of wired to an empty list (f03).
+      local list, fetched = fetch_threads(now, now.window)
+      if fetched then
+        apply_threads(list, now.window)
+      end
+    end
   end
   if text then
     return post(text)
