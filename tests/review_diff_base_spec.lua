@@ -861,6 +861,26 @@ do
   ok(#set_threads_calls == 0, 'comment failure: resolved_threads not refreshed', vim.inspect(set_threads_calls))
 end
 
+-- A comment can post successfully, but the thread-list re-fetch that follows it can still
+-- fail on its own (flaky GET right after a POST that just proved the network was up) -- that
+-- must NOT wipe the existing signs/resolved_threads by wiring an empty list over them (f03).
+-- The other three wire_threads call sites (M.open/select_iteration/reset_window) legitimately
+-- rebuild the view from scratch on such a failure; this call site must leave it alone instead.
+do
+  reset()
+  open_pr()
+  notifications, post_calls = {}, {}
+  signs_calls, set_threads_calls = {}, {}
+  threads_result = { code = 1, stdout = '', stderr = 'no route to host' }
+
+  review.comment('ship it')
+
+  ok(#post_calls == 1, 'comment success, threads refetch fails: post attempted', #post_calls)
+  ok(#signs_calls == 0, 'comment success, threads refetch fails: signs not touched', vim.inspect(signs_calls))
+  ok(#set_threads_calls == 0, 'comment success, threads refetch fails: resolved_threads not touched', vim.inspect(set_threads_calls))
+  ok(has_level(vim.log.levels.WARN), 'comment success, threads refetch fails: notifies WARN', vim.inspect(notifications))
+end
+
 -- A comment prompted via vim.ui.input can have its callback fire after the user switches to a
 -- different PR (state.set() replaces the whole context table wholesale). The ctx captured at
 -- M.comment's entry is stale by then and must not be used to post or refresh -- same
