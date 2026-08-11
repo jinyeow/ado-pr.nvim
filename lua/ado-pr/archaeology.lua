@@ -108,13 +108,14 @@ function M.commit_for_iteration(iterations, id)
   return commit
 end
 
--- Whether it is safe for M.step to write into the left buffer/window -- extracted so the
--- guard is unit-testable (tests/archaeology_spec.lua) without live Neovim handles. A
--- split-only close (one of the tab's two windows closes without the tab itself closing,
--- see register_tab_close's WinClosed handling below) wipes the left buffer
--- (bufhidden=wipe) or closes the left window while the session table itself is left in
--- place (WinClosed no longer tears it down, issue #74) -- this is the steady-state path
--- that catches a lone surviving split and WARNs, not a narrow race.
+-- Whether it is safe for M.step to write into a given buffer/window -- extracted so the
+-- guard is unit-testable (tests/archaeology_spec.lua) without live Neovim handles. Called
+-- once per split (left and right, M.step below): a split-only close (one of the tab's two
+-- windows closes without the tab itself closing, see register_tab_close's WinClosed
+-- handling below) wipes that split's buffer (bufhidden=wipe) or closes its window while
+-- the session table itself is left in place (WinClosed no longer tears it down, issue
+-- #74) -- this is the steady-state path that catches a lone surviving split (either side)
+-- and WARNs, not a narrow race.
 function M.session_steppable(buf_valid, win_valid)
   return buf_valid and win_valid
 end
@@ -313,7 +314,9 @@ function M.step(tab, delta)
   if not (s and s.iterations) then
     return
   end
-  if not M.session_steppable(vim.api.nvim_buf_is_valid(s.left_buf), vim.api.nvim_win_is_valid(s.left_win)) then
+  local left_ok = M.session_steppable(vim.api.nvim_buf_is_valid(s.left_buf), vim.api.nvim_win_is_valid(s.left_win))
+  local right_ok = M.session_steppable(vim.api.nvim_buf_is_valid(s.right_buf), vim.api.nvim_win_is_valid(s.right_win))
+  if not (left_ok and right_ok) then
     vim.notify('ado-pr: archaeology session no longer has a valid buffer/window to step', vim.log.levels.WARN)
     return
   end
@@ -441,6 +444,7 @@ local function open_diff_tab(origin_tab, spec)
     kind = spec.kind,
     left_buf = left_buf,
     left_win = left_win,
+    right_buf = right_buf,
     right_win = right_win,
     origin_iteration = spec.origin_iteration,
     current_iteration = spec.origin_iteration,

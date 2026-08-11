@@ -296,6 +296,69 @@ do
   az.list_iterations, az.list_threads_tracked, az.item_content = real_list_iterations, real_list_threads_tracked, real_item_content
 end
 
+do
+  -- Mirrors the left-split-close test above (issue #74), but for the RIGHT split:
+  -- closing only right_win must also make M.step WARN and stop, not silently proceed
+  -- (the original #74 guard only checked left_buf/left_win).
+  local origin_tab = vim.api.nvim_get_current_tabpage()
+
+  az.list_iterations = function()
+    return { { id = 1, sourceRefCommit = { commitId = 'c1' } } }
+  end
+  az.list_threads_tracked = function()
+    return {
+      {
+        id = 556,
+        status = 'active',
+        pullRequestThreadContext = {
+          iterationContext = { firstComparingIteration = 1 },
+          trackingCriteria = { origFilePath = '/f.lua', origRightFileStart = { line = 1 }, origRightFileEnd = { line = 1 } },
+        },
+      },
+    }
+  end
+  az.item_content = function()
+    return 'original line 1\noriginal line 2'
+  end
+
+  local current_buf = vim.api.nvim_create_buf(false, true)
+  vim.api.nvim_buf_set_lines(current_buf, 0, -1, false, { 'current line 1', 'current line 2' })
+  local diff_state = { windows = { b = { bufnr = current_buf } } }
+
+  archaeology.open({ id = 556, status = 'active' }, { side = 'right', line_start = 1, line_end = 1 }, {}, diff_state)
+
+  local tab = vim.api.nvim_get_current_tabpage()
+  local wins = vim.api.nvim_tabpage_list_wins(tab)
+  eq(#wins, 2, 'open (right-split test): two windows in the archaeology tab')
+  local right_win = wins[2]
+
+  vim.api.nvim_win_close(right_win, true)
+  vim.wait(50)
+
+  eq(vim.api.nvim_get_current_tabpage(), origin_tab, 'right-split-close: focus restored to the origin tab')
+  ok(vim.api.nvim_tabpage_is_valid(tab), 'right-split-close: the archaeology tab itself is still open')
+
+  vim.api.nvim_set_current_tabpage(tab)
+  stub_notify()
+  archaeology.step(tab, 1)
+  restore_notify()
+
+  eq(#notifications, 1, 'step after right-split-close: exactly one notification')
+  if notifications[1] then
+    eq(notifications[1].level, vim.log.levels.WARN, 'step after right-split-close: WARNs, does not silently proceed')
+    ok(
+      notifications[1].msg:find('no longer has a valid buffer/window to step', 1, true) ~= nil,
+      'step after right-split-close: warns about the invalid buffer/window',
+      notifications[1].msg
+    )
+  end
+
+  vim.cmd('tabclose')
+  vim.wait(50)
+
+  az.list_iterations, az.list_threads_tracked, az.item_content = real_list_iterations, real_list_threads_tracked, real_item_content
+end
+
 -- ---------------------------------------------------------------------------
 -- M.open -- a thread with trackingCriteria (so it clears M.open's early-return gate)
 -- but no iterationContext must still fall back to the explanation tab, not error --
