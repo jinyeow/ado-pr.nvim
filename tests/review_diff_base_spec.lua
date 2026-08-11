@@ -838,12 +838,32 @@ do
   open_pr()
   notifications, post_calls = {}, {}
   signs_calls, set_threads_calls = {}, {}
+  -- Arm the follow-up GET with the posted thread itself (id 999, matching post_result's
+  -- stub response) so the assertions below prove the posted thread's data actually reached
+  -- set_threads_calls, not just that some refresh call happened.
+  threads_result = {
+    code = 0,
+    stdout = vim.json.encode({
+      count = 1,
+      value = {
+        {
+          id = 999,
+          status = 'active',
+          threadContext = { filePath = '/src/foo.lua', rightFileStart = { line = 9, offset = 1 } },
+          comments = { { author = 'A', publishedDate = '2026-01-01', commentType = 'text', content = 'ship it' } },
+        },
+      },
+    }),
+    stderr = '',
+  }
 
   review.comment('ship it')
 
   ok(#post_calls == 1, 'comment success: thread posted', #post_calls)
   ok(#signs_calls > 0, 'comment success: signs refreshed', vim.inspect(signs_calls))
   ok(#set_threads_calls > 0, 'comment success: resolved_threads refreshed', vim.inspect(set_threads_calls))
+  local posted = set_threads_calls[1] and set_threads_calls[1].list and set_threads_calls[1].list[1]
+  ok(posted and posted.id == 999, 'comment success: the posted thread (id 999) reached resolved_threads', vim.inspect(set_threads_calls))
 end
 
 do
