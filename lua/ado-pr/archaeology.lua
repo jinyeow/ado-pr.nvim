@@ -174,7 +174,25 @@ local HL = { active = 'DiagnosticSignInfo', resolved = 'Comment' }
 local RANGE_SIGN = '│'
 
 -- Keyed by the archaeology tab itself (not the review tab it was opened from) -- same
--- reasoning as view.lua's sessions table, applied to a tab instead of a pane.
+-- reasoning as view.lua's sessions table, applied to a tab instead of a pane. Two shapes
+-- share this table: an explanation-tab session (open_explanation_tab, no tracked-thread
+-- data to diff) and a diff-tab session (open_diff_tab, below) -- the diff-tab-only fields
+-- are called out per-field rather than split into two `---@class`es, since EmmyLua has no
+-- clean way to express "table is either shape A or shape B" here.
+---@class AdoPrArchaeologySession
+---@field origin_tab integer the review tab this session was opened from
+---@field thread table the PR comment thread this session is for
+---@field ctx AdoPrContext diff-tab only
+---@field iterations table[] diff-tab only -- az.list_iterations' raw response
+---@field origin table diff-tab only -- threads_mod.original(matched)'s original-side range
+---@field kind 'active'|'resolved' diff-tab only
+---@field left_buf integer diff-tab only -- the original-side buffer
+---@field left_win integer diff-tab only
+---@field right_buf integer diff-tab only -- the current-side buffer
+---@field right_win integer diff-tab only
+---@field origin_iteration integer|nil diff-tab only -- the iteration the thread was created at
+---@field current_iteration integer|nil diff-tab only -- the iteration M.step currently shows
+---@type table<integer, AdoPrArchaeologySession>
 local sessions = {}
 
 -- `az.item_content`'s body, normalised to buffer lines: CRLF/CR collapsed to LF before
@@ -401,6 +419,22 @@ local function current_source(diff_state, range)
   return diff_state.windows.b, range.side == 'right'
 end
 
+-- open_diff_tab's `spec` -- everything M.open has already resolved (tracked-thread data,
+-- the original commit's content, the current-side buffer's already-loaded lines) before
+-- handing off to build the two-buffer diff.
+---@class AdoPrArchaeologyDiffTabSpec
+---@field thread table the PR comment thread this session is for
+---@field ctx AdoPrContext
+---@field iterations table[] az.list_iterations' raw response
+---@field origin table threads_mod.original(matched)'s original-side range
+---@field origin_iteration integer|nil the iteration the thread was created at
+---@field kind 'active'|'resolved'
+---@field current_range table|nil the current-side range to sign, nil when unsignable (current_source)
+---@field current_lines string[] the current-side buffer's content, already loaded
+---@field current_filetype string the current-side buffer's filetype, reused for both panes
+---@field left_lines string[] the original-side content, fetched via az.item_content
+
+---@param spec AdoPrArchaeologyDiffTabSpec
 local function open_diff_tab(origin_tab, spec)
   vim.cmd('tabnew')
   local tab = vim.api.nvim_get_current_tabpage()
