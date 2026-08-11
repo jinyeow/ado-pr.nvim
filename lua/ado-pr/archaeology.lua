@@ -14,7 +14,10 @@
 -- in tests/archaeology_spec.lua, same split
 -- threads.lua/anchor.lua use. Everything else is untested adapter code over diffview
 -- internals and Neovim's window/buffer API, matching view.lua/signs.lua's own split --
--- validated by smoke test against a live PR.
+-- validated by smoke test against a live PR. The exception is register_tab_close's
+-- WinClosed handling and M.step's session_steppable guard together (issue #74): real
+-- tabpage/window state, exercised directly in tests/archaeology_spec.lua rather than
+-- mocked, same as view.lua's own tabpage-lifecycle tests.
 local M = {}
 
 local az = require('ado-pr.az')
@@ -108,9 +111,10 @@ end
 -- Whether it is safe for M.step to write into the left buffer/window -- extracted so the
 -- guard is unit-testable (tests/archaeology_spec.lua) without live Neovim handles. A
 -- split-only close (one of the tab's two windows closes without the tab itself closing,
--- see register_tab_close's WinClosed handling below) can wipe the left buffer
--- (bufhidden=wipe) or close the left window while the session table itself still lingers
--- in the brief window before that teardown runs.
+-- see register_tab_close's WinClosed handling below) wipes the left buffer
+-- (bufhidden=wipe) or closes the left window while the session table itself is left in
+-- place (WinClosed no longer tears it down, issue #74) -- this is the steady-state path
+-- that catches a lone surviving split and WARNs, not a narrow race.
 function M.session_steppable(buf_valid, win_valid)
   return buf_valid and win_valid
 end
@@ -248,8 +252,12 @@ end
 --
 -- A diff tab has two windows (left_win/right_win) that can close independently of the tab
 -- itself (e.g. `:close` on just one split) -- the WinClosed autocmd below catches that case
--- and tears the session down the same way, since a lone surviving split has no session left
--- to usefully operate on (its buffer/window pairing with the other side is gone).
+-- and restores focus to the review tab, same as a full close, but deliberately leaves the
+-- session table in place (issue #74): nil-ing it here made M.step's "never had a session"
+-- and "just lost its window" cases indistinguishable, so stepping after a split-close
+-- silently no-op'd instead of warning. M.step's own session_steppable guard is what now
+-- catches the lone surviving split and WARNs; TabClosed above still tears the session down
+-- fully once the tab itself actually closes.
 local function register_tab_close(tab, origin_tab)
   local group = vim.api.nvim_create_augroup('AdoPrArchaeologyClose' .. tostring(tab), { clear = true })
   vim.api.nvim_create_autocmd('TabClosed', {
@@ -275,7 +283,11 @@ local function register_tab_close(tab, origin_tab)
       if closed_win ~= s.left_win and closed_win ~= s.right_win then
         return -- some other window in this tab, not one of this session's own
       end
-      teardown_session(tab, origin_tab, group)
+      -- Restore focus only -- see the comment above register_tab_close for why the
+      -- session table itself is left alone here.
+      if vim.api.nvim_tabpage_is_valid(origin_tab) then
+        vim.api.nvim_set_current_tabpage(origin_tab)
+      end
     end),
   })
 end
