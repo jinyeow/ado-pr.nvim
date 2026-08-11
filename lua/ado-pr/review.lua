@@ -587,6 +587,9 @@ function M.comment(text, range)
       thread_id and ('ado-pr: thread posted on !' .. ctx.id) or ('ado-pr: ' .. (perr or 'post failed')),
       thread_id and vim.log.levels.INFO or vim.log.levels.ERROR
     )
+    if thread_id then
+      wire_threads(ctx, ctx.window)
+    end
   end
   if text then
     return post(text)

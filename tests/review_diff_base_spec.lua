@@ -79,7 +79,7 @@ local iterations = {
 
 local calls, post_calls
 local checkout_result, show_result, fetch_result, revparse_result, threads_result
-local override_fetch_result
+local override_fetch_result, post_result
 
 -- The git argv with any leading `-c <option>` pairs dropped, so the dispatch and the
 -- assertions below see the subcommand token whether the caller is worktree.lua (which
@@ -176,7 +176,7 @@ local function stub_system()
       table.insert(post_calls, { cmd = cmd })
       return {
         wait = function()
-          return { code = 0, stdout = vim.json.encode({ id = 999 }), stderr = '' }
+          return post_result
         end,
       }
     elseif vim.tbl_contains(cmd, 'pullRequestThreads') then
@@ -247,6 +247,7 @@ local function reset()
   revparse_result = { code = 0, stdout = 'deadbeef\n', stderr = '' }
   threads_result = { code = 0, stdout = vim.json.encode({ count = 0, value = {} }), stderr = '' }
   override_fetch_result = { code = 0, stdout = '', stderr = '' }
+  post_result = { code = 0, stdout = vim.json.encode({ id = 999 }), stderr = '' }
   cmd_error_on = nil
 end
 
@@ -827,6 +828,37 @@ do
 
   eq(current_call_args, { n = 1, { line_start = 10, line_end = 15 } }, 'comment pass-through: range forwarded to anchor.current unchanged')
   ok(#post_calls == 1, 'comment pass-through: thread posted', #post_calls)
+end
+
+-- A posted comment must refresh signs/resolved_threads immediately (issue #78) -- every
+-- other diff-scope-mutating flow in this file goes through wire_threads after changing
+-- state; M.comment was the one write path that skipped it.
+do
+  reset()
+  open_pr()
+  notifications, post_calls = {}, {}
+  signs_calls, set_threads_calls = {}, {}
+
+  review.comment('ship it')
+
+  ok(#post_calls == 1, 'comment success: thread posted', #post_calls)
+  ok(#signs_calls > 0, 'comment success: signs refreshed', vim.inspect(signs_calls))
+  ok(#set_threads_calls > 0, 'comment success: resolved_threads refreshed', vim.inspect(set_threads_calls))
+end
+
+do
+  reset()
+  open_pr()
+  notifications, post_calls = {}, {}
+  signs_calls, set_threads_calls = {}, {}
+  post_result = { code = 1, stdout = '', stderr = 'post failed' }
+
+  review.comment('ship it')
+
+  ok(#post_calls == 1, 'comment failure: post attempted', #post_calls)
+  ok(has_level(vim.log.levels.ERROR), 'comment failure: notifies ERROR', vim.inspect(notifications))
+  ok(#signs_calls == 0, 'comment failure: signs not refreshed', vim.inspect(signs_calls))
+  ok(#set_threads_calls == 0, 'comment failure: resolved_threads not refreshed', vim.inspect(set_threads_calls))
 end
 
 vim.system = real_system
