@@ -52,6 +52,9 @@ require('ado-pr').setup({
     prev_thread = '[t',
     show_thread = '<F6>', -- shows the narrowest thread here; pressed again on the same line, cycles
     pick_thread = '<F7>', -- picks a specific thread from every one covering the line (fzf-lua)
+    open_archaeology = '<F9>', -- opens the original-vs-current tab for the thread here; same key closes it
+    next_iteration = ']i', -- archaeology tab only: steps the original side to the next iteration
+    prev_iteration = '[i', -- archaeology tab only: steps the original side to the previous iteration
   },
 })
 ```
@@ -104,6 +107,8 @@ lua/ado-pr/
   signs.lua    thread markers in diffview's diff buffers, both sides (adapter over resolved_threads.lua + hunks.lua + diffview_state)
   hunks.lua    map an old-side line through a hunk table to its new-buffer row (pure: no Neovim API, no diffview, no git)
   view.lua     thread follower pane: split below the diff, tracks the cursor, ]t/[t (adapter over resolved_threads.lua)
+  archaeology.lua  original-vs-current diff tab for one thread: re-fetches trackingCriteria, fetches original
+                   content via az.item_content, signs both sides, ]i/[i steps iterations (pure + adapter)
   diffview_state.lua  active diffview view: entry, layout kind, per-side win/buf, inline hunks
   state.lua    active-PR context (id/repoId/project/base) for the review session
   review.lua   fetch + route checkout → fetch PR target ref → DiffviewOpen target...HEAD; post/sign comment threads
@@ -132,7 +137,12 @@ tests/         headless assert specs (`nvim --headless -l tests/<name>_spec.lua`
 6. **[done] Diff-base override** — `:AdoPrSetDiffBase <ref>` / `:AdoPrShowDiffBase` /
    `:AdoPrResetDiffBase`, a local-only override of what the full-PR diff is computed against
    (any git ref), independent of iteration browsing.
-7. Live refresh, reviewers, status checks.
+7. **[done] Archaeology tab** — `<F9>` opens a dedicated tab showing a thread's original file
+   content (left, fetched fresh via `az.item_content`, never local git) against the current file
+   (right, reused from the live diff), both signed and diffed; `]i`/`[i` step the original side
+   through the PR's iterations; a thread with no tracking data gets a plain-text explanation
+   instead. Same key or `:tabclose` returns to the review tab. Needs a live-PR smoke test.
+8. Live refresh, reviewers, status checks.
 
 The hard part is step 2/3: anchoring threads onto diffview buffers. Side is taken from the **focused
 diff pane** (right = new, left = old), and the path from diffview's `cur_entry` — the *displayed* diff

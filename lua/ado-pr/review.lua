@@ -4,6 +4,7 @@ local M = {}
 
 local az = require('ado-pr.az')
 local anchor = require('ado-pr.anchor')
+local archaeology = require('ado-pr.archaeology')
 local config = require('ado-pr.config')
 local signs = require('ado-pr.signs')
 local resolved_threads = require('ado-pr.resolved_threads')
@@ -321,6 +322,7 @@ function M.open(id)
   -- only attaches on the Diffview-success branch above.
   if has_diffview then
     view.attach()
+    archaeology.attach()
   else
     vim.notify('ado-pr: thread follower pane needs diffview.nvim', vim.log.levels.INFO)
   end
@@ -450,6 +452,7 @@ function M.select_iteration(iterations, id)
   set_diff({ base = resolved.base_commit, head = resolved.head_commit, window = resolved.window })
   wire_threads(state.get(), resolved.window)
   view.attach()
+  archaeology.attach()
 end
 
 -- (Re)open the full-PR view: the plain thread list and the diff against `new_override_base`
@@ -486,6 +489,7 @@ local function reopen_full_view(new_override_base)
   set_diff({ base = base, head = nil, window = nil })
   wire_threads(state.get(), nil)
   view.attach()
+  archaeology.attach()
 end
 
 -- Return to the full-PR view from browsing an iteration.
