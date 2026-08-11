@@ -861,6 +861,37 @@ do
   ok(#set_threads_calls == 0, 'comment failure: resolved_threads not refreshed', vim.inspect(set_threads_calls))
 end
 
+-- A comment prompted via vim.ui.input can have its callback fire after the user switches to a
+-- different PR (state.set() replaces the whole context table wholesale). The ctx captured at
+-- M.comment's entry is stale by then and must not be used to post or refresh -- same
+-- opened_for_id guard pattern as M.browse_iterations (issue #f01).
+do
+  reset()
+  open_pr()
+  notifications, post_calls = {}, {}
+  signs_calls, set_threads_calls = {}, {}
+  anchor_side = 'right'
+
+  local real_ui_input = vim.ui.input
+  local captured_post
+  vim.ui.input = function(_, on_confirm)
+    captured_post = on_confirm
+  end
+
+  review.comment()
+  ok(captured_post ~= nil, 'precondition: vim.ui.input prompted')
+
+  -- Simulate a PR switch happening while the prompt is still open.
+  state.set({ id = 'other-pr', repositoryId = 'other-repo', project = 'other' })
+  captured_post('late comment')
+  vim.ui.input = real_ui_input
+
+  ok(#post_calls == 0, 'comment race: stale PR switch -- thread not posted')
+  ok(#signs_calls == 0, 'comment race: stale PR switch -- signs not refreshed')
+  ok(#set_threads_calls == 0, 'comment race: stale PR switch -- resolved_threads not refreshed')
+  ok(has_level(vim.log.levels.WARN), 'comment race: stale PR switch -- notifies WARN', vim.inspect(notifications))
+end
+
 vim.system = real_system
 vim.cmd = real_cmd
 vim.notify = real_notify

@@ -578,17 +578,28 @@ function M.comment(text, range)
     )
     return
   end
+  -- Captured now, not read again from state.get() inside post() below -- if the user opens
+  -- a different PR while vim.ui.input's prompt is still open, post() must detect that its
+  -- captured ctx is for a PR that's no longer active, rather than posting to the stale PR and
+  -- overwriting the currently-displayed PR's thread signs (see M.browse_iterations' own
+  -- opened_for_id guard for the same pattern).
+  local opened_for_id = ctx.id
   local function post(content)
     if not content or content == '' then
       return
     end
-    local thread_id, perr = az.post_thread(ctx, a, content)
+    local now = state.get()
+    if not (now and now.id == opened_for_id) then
+      vim.notify('ado-pr: active PR changed before the comment was submitted -- not posted', vim.log.levels.WARN)
+      return
+    end
+    local thread_id, perr = az.post_thread(now, a, content)
     vim.notify(
-      thread_id and ('ado-pr: thread posted on !' .. ctx.id) or ('ado-pr: ' .. (perr or 'post failed')),
+      thread_id and ('ado-pr: thread posted on !' .. now.id) or ('ado-pr: ' .. (perr or 'post failed')),
       thread_id and vim.log.levels.INFO or vim.log.levels.ERROR
     )
     if thread_id then
-      wire_threads(ctx, ctx.window)
+      wire_threads(now, now.window)
     end
   end
   if text then
